@@ -163,7 +163,7 @@ class CapturePacerTest {
         assertEquals("on the latest screen", 2, recorder.bufferedFrameCount)
     }
 
-    /** A screen whose reads are slow (20 ms of main-thread time, as a big list on the emulator): the pacer backs off. */
+    /** A screen whose reads are slow (60 ms of main-thread time each): the time bank backs the pacer off. */
     private inner class SlowScreen : WireframeFrameSource by FakeSource() {
         var onDraw: (() -> Unit)? = null
         var shown = rows.screen(0)
@@ -178,7 +178,7 @@ class CapturePacerTest {
 
         override fun capture(timestampMs: Long, href: String?): WireframeFrame {
             reads.add(timestampMs)
-            scheduler.nowMs += 20
+            scheduler.nowMs += 60
             return WireframeFrame(shown, 400f, 800f, timestampMs, href)
         }
     }
@@ -199,7 +199,7 @@ class CapturePacerTest {
             screen.onDraw?.invoke()
             scheduler.advance(16)
         }
-        assertEquals("backed off to one capture a second", 1000L, recorder.pacer.intervalMs)
+        assertTrue("backed off: every ${recorder.pacer.intervalMs} ms", recorder.pacer.intervalMs >= 800)
         val stopped = scheduler.now()
         val before = screen.reads.size
         scheduler.advance(2000)
@@ -223,9 +223,9 @@ class CapturePacerTest {
             screen.onDraw?.invoke()
             scheduler.advance(400)
         }
-        assertEquals(1000L, recorder.pacer.intervalMs)
-        val inLastFive = screen.reads.count { it >= start + 3000 }
-        assertTrue("$inLastFive captures in the last 5 s: ${screen.reads.map { it - start }}", inLastFive <= 6)
+        // No capture as if at rest: none sooner than the lowered interval (a slow read keeps it at 400 ms at least).
+        val gaps = screen.reads.zipWithNext { a, b -> b - a }
+        assertTrue("gaps between captures: $gaps", gaps.all { it >= 400 })
     }
 
     @Test
@@ -241,10 +241,20 @@ class CapturePacerTest {
             assertEquals(expected, pacer.intervalMs)
             t += pacer.intervalMs
         }
-        // A main-thread read over 8 ms is falling behind too, however fast the rest.
+        // A main-thread read over 8 ms is one step down, never more: reads of 9 ms (a CI emulator's) keep 2.5 a second.
         val readBound = CapturePacer()
         readBound.captured(0, mainNanos = 9_000_000, totalNanos = 9_000_000)
         assertEquals(400L, readBound.intervalMs)
+        for (k in 1..20) readBound.captured(k * 400L, mainNanos = 9_000_000, totalNanos = 9_000_000)
+        assertEquals("not the floor", 400L, readBound.intervalMs)
+        // The bank and ticks that come while a capture runs are what back off further.
+        val bank = CapturePacer()
+        bank.captured(0, mainNanos = 60_000_000, totalNanos = 60_000_000)
+        bank.captured(200, mainNanos = 60_000_000, totalNanos = 60_000_000)
+        assertEquals(CapturePacer.Tick.BANK, bank.tick(400, dirty = true, busy = false))
+        assertEquals(800L, bank.intervalMs)
+        assertEquals(CapturePacer.Tick.BUSY, bank.tick(1200, dirty = true, busy = true))
+        assertEquals(1000L, bank.intervalMs)
         // Fast captures bring it back, a quarter at a time.
         val back = ArrayList<Long>()
         while (pacer.intervalMs > 200) {

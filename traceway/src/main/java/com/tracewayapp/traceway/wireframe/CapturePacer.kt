@@ -11,12 +11,16 @@ import kotlin.math.min
  * - only when the screen changed (the caller says whether it is dirty);
  * - never two at once: a tick that comes while a capture runs is dropped,
  *   not queued;
- * - captures that fall behind (all of it slower than the interval, or the
- *   main-thread read over [slowReadMs]) double the interval, down to one
- *   capture a second ([maxIntervalMs]); fast ones bring it back a quarter
- *   at a time;
  * - the main-thread reads may use [bankMs] in any rolling second: when that
- *   is spent, ticks are dropped until it refills.
+ *   is spent, ticks are dropped until it refills;
+ * - what drives the backoff is the bank and "still processing when the next
+ *   tick comes": a tick dropped for either, or a capture slower in all than
+ *   the interval, doubles the interval, down to one capture a second
+ *   ([maxIntervalMs]);
+ * - a main-thread read over [slowReadMs] is only one step down (to twice
+ *   the shortest interval), never a reason to stay at the floor: a CI
+ *   emulator's reads take 9 to 30 ms;
+ * - captures within the bank bring the interval back a quarter at a time.
  *
  * It also keeps what the session reports: the median captures per second
  * (over the seconds the screen was changing) and the ticks dropped. All
@@ -76,10 +80,12 @@ internal class CapturePacer(
         note(nowMs, captured = false)
         if (busy) {
             dropped++
+            backOff()
             return Tick.BUSY
         }
         if (bankUsedNanos(nowMs) >= bankMs * 1_000_000) {
             dropped++
+            backOff()
             return Tick.BANK
         }
         return Tick.CAPTURE
@@ -98,12 +104,18 @@ internal class CapturePacer(
         readStarts.addLast(startMs)
         readNanos.addLast(max(0L, mainNanos))
         note(startMs, captured = true)
-        val behind = totalNanos > intervalMs * 1_000_000 || mainNanos > slowReadMs * 1_000_000
-        intervalMs = if (behind) {
-            min(maxIntervalMs, intervalMs * 2)
-        } else {
-            max(minIntervalMs, intervalMs * 3 / 4)
+        // A slow read is one step down, no more; the bank and late captures are what back off further.
+        val floor = if (mainNanos > slowReadMs * 1_000_000) min(maxIntervalMs, minIntervalMs * 2) else minIntervalMs
+        intervalMs = when {
+            totalNanos > intervalMs * 1_000_000 -> min(maxIntervalMs, intervalMs * 2)
+            bankUsedNanos(startMs) < bankMs * 1_000_000 -> max(floor, intervalMs * 3 / 4)
+            else -> max(floor, intervalMs)
         }
+    }
+
+    /** Still processing at a tick, or the bank spent: twice the interval, down to the floor. */
+    private fun backOff() {
+        intervalMs = min(maxIntervalMs, intervalMs * 2)
     }
 
     /** The main-thread time the reads of the second before [nowMs] used. */
