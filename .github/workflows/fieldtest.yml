@@ -147,7 +147,8 @@ jobs:
       FM_STARTUP: ${{ matrix.job.startup }}
       FM_STARTUP_REPEAT: ${{ matrix.job.repeat }}
       FM_TARGET: emulator-api34-google_apis-x86_64
-      FM_CAMPAIGN: FT-20261128-1
+      # The full benchmark of the SDK as it ships (every fix and the capture rules); FT-20261128-1 was the field test.
+      FM_CAMPAIGN: FT-20261129-B
       FM_KEEP_RAW: ${{ inputs.mode == 'smoke' && '1' || '0' }}
       # relaunch: the run's session is over 60 s after its last activity, and the app opens again 75 s after Home, so
       # the SDK ends it at that start (android-003/004).
