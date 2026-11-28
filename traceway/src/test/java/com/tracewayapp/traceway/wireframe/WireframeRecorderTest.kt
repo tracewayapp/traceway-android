@@ -451,9 +451,11 @@ class WireframeRecorderTest {
 
     @Test
     fun `the frame rate and the ring are clamped`() {
-        assertEquals(1, recorder(fps = 0).fps)
-        assertEquals(30, recorder(fps = 60).fps)
-        assertEquals(10, WireframeRecorder(50, source = source, mainThread = ManualMainThread(scheduler), clock = scheduler::now).fps)
+        // At most 5 captures a second (CAPTURE-RULES); 0 or less is the default, 5.
+        assertEquals(5, recorder(fps = 0).fps)
+        assertEquals(5, recorder(fps = 60).fps)
+        assertEquals(2, recorder(fps = 2).fps)
+        assertEquals(5, WireframeRecorder(50, source = source, mainThread = ManualMainThread(scheduler), clock = scheduler::now).fps)
         val tiny = recorder(maxFrames = 0)
         for (i in 0 until 4) {
             scheduler.advance(100)
