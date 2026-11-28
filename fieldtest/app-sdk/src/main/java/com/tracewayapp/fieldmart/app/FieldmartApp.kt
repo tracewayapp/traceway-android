@@ -48,14 +48,17 @@ object TracewayTelemetry : Telemetry {
         )
         val images = mapOf("replay" to mapOf("images" to "always"))
         val noImages = mapOf("replay" to mapOf("images" to "off"))
-        val variant = when (s.variant) {
+        // `<variant>-fps<N>`: the variant at another capture rate (a cell of its own in the plan, same build).
+        val fpsVariant = Regex("^(.+)-fps(\\d+)$").find(s.variant)
+        val variant = when (fpsVariant?.groupValues?.get(1) ?: s.variant) {
             "buffer" -> common.copy(screenCapture = true, collection = images)
             "stream-img" -> common.copy(screenCapture = true, recordAllSessions = true, collection = images)
             "stream-noimg" -> common.copy(screenCapture = true, recordAllSessions = true, collection = noImages)
             else -> common
         }
         val timed = s.sessionTimeoutMs?.let { variant.copy(sessionTimeoutMs = it) } ?: variant
-        return s.fps?.let { timed.copy(fps = it) } ?: timed
+        val fps = fpsVariant?.groupValues?.get(2)?.toIntOrNull() ?: s.fps
+        return fps?.let { timed.copy(fps = it) } ?: timed
     }
 
     override fun interceptors(): List<Interceptor> = listOf(TracewayOkHttpInterceptor())
