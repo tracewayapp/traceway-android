@@ -157,8 +157,9 @@ class WireframeRecorderTest {
     }
 
     @Test
-    fun `captures after draws, at most fps a second, and not while nothing draws`() {
+    fun `captures after draws, at most 5 a second, and not while nothing draws`() {
         source.screen = rows.screen(0)
+        // Asked for 10 a second: the most the SDK captures is 5.
         val recorder = recorder(maxFrames = 500, fps = 10)
         recorder.start()
         scheduler.runDue()
@@ -173,7 +174,7 @@ class WireframeRecorderTest {
             scheduler.advance(16)
         }
         val captured = source.captures - 1
-        assertTrue("captured $captured times", captured in 18..21)
+        assertTrue("captured $captured times", captured in 9..11)
         assertNotNull(recorder.captureRecording("c"))
     }
 

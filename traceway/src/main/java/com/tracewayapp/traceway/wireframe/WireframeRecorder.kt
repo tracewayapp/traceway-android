@@ -4,13 +4,16 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import com.tracewayapp.traceway.interaction.PointerListener
 import com.tracewayapp.traceway.internal.Cancellable
 import com.tracewayapp.traceway.internal.Json
 import com.tracewayapp.traceway.replay.ReplaySource
 import com.tracewayapp.traceway.replay.SessionRecordingPayload
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Where frames come from: the app's windows on a device, or frames a test
@@ -39,10 +42,21 @@ internal interface MainThread {
     fun post(delayMs: Long, task: () -> Unit): Cancellable
 }
 
-internal object AndroidMainThread : MainThread {
-    private val handler by lazy { Handler(Looper.getMainLooper()) }
+internal object AndroidMainThread : LooperThread({ Looper.getMainLooper() })
 
-    override fun isCurrent(): Boolean = Looper.myLooper() == Looper.getMainLooper()
+/**
+ * The capture thread: it owns the capture schedule and does the work after
+ * the main thread's read (CAPTURE-RULES). One for the process.
+ */
+internal object CaptureThread : LooperThread({
+    HandlerThread("TracewayCapture", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }.looper
+})
+
+/** A thread with a [Looper], as a [MainThread]: its tasks run there, and none can throw out of it. */
+internal open class LooperThread(looper: () -> Looper) : MainThread {
+    private val handler by lazy { Handler(looper()) }
+
+    override fun isCurrent(): Boolean = Looper.myLooper() == handler.looper
 
     override fun post(delayMs: Long, task: () -> Unit): Cancellable {
         val runnable = Runnable {
@@ -70,9 +84,14 @@ internal fun logDebug(message: String) {
  * document, and what changes from frame to frame becomes rrweb mutations.
  * The dashboard replays it with the same player as a browser session.
  *
- * The screen is captured on the main thread after frames the app draws, at
- * most [fps] times a second, and not at all while nothing draws or the app
- * is in the background. Frames share the nodes that did not change, so the
+ * Capturing follows the rules every Traceway SDK shares ([CapturePacer]):
+ * a draw only marks the screen dirty; the capture thread looks at most [fps]
+ * times a second (5 at most) and captures only a dirty screen, through one
+ * short read of the view tree on the main thread, posted after the frame;
+ * a tick that comes while a capture runs is dropped, slow captures lower
+ * the rate down to one a second, and the main thread's reads may use 100 ms
+ * in any second. Nothing is captured while nothing draws or the app is in
+ * the background. Frames share the nodes that did not change, so the
  * ring of the last `maxFrames` frames stays small. A clip is assembled when
  * it is asked for, on any thread: a full snapshot of the screen as it was
  * when the clip starts, then the mutations and touches up to its end, so
@@ -82,17 +101,25 @@ internal fun logDebug(message: String) {
  */
 internal class WireframeRecorder(
     maxFrames: Int,
-    fps: Int = 10,
+    fps: Int = CapturePacer.MAX_FPS,
     private val source: WireframeFrameSource,
     private val mainThread: MainThread = AndroidMainThread,
     private val clock: () -> Long = System::currentTimeMillis,
     private val debug: Boolean = false,
     private val log: (String) -> Unit = ::logDebug,
+    /** The capture thread; a test's main thread is its capture thread too, so it runs on the test's clock. */
+    captureThread: MainThread? = null,
+    /** What captures are timed with: the device's nanoTime, or a test's clock. */
+    nanos: (() -> Long)? = null,
 ) : ReplaySource, PointerListener {
 
-    val fps: Int = fps.coerceIn(1, 30)
+    val fps: Int = CapturePacer.clampFps(fps)
     private val maxFrames = if (maxFrames < 2) 2 else maxFrames
-    private val intervalMs = 1000L / this.fps
+    private val captureThread: MainThread = captureThread ?: if (mainThread === AndroidMainThread) CaptureThread else mainThread
+    private val nanos: () -> Long = nanos ?: if (mainThread === AndroidMainThread) System::nanoTime else { { clock() * 1_000_000L } }
+
+    /** When to capture; owned by the capture thread, read by the session's reports. */
+    val pacer = CapturePacer(minIntervalMs = 1000L / this.fps)
 
     private val lock = Any()
     private val frames = ArrayList<WireframeFrame>()
@@ -109,17 +136,20 @@ internal class WireframeRecorder(
     private var paused = false
 
     // Main thread only.
-    private var timer: Cancellable? = null
-    private var lastCaptureMs = 0L
     private var observing = false
     private val lastMoveMs = HashMap<Int, Long>()
 
-    /** Time spent capturing, for the debug log. */
+    /** Something was drawn (or touched) since the last capture: set from any thread, cleared by the capture thread. */
     @Volatile
-    private var captureNanos = 0L
+    private var dirty = false
 
-    @Volatile
-    private var captures = 0
+    /** A tick is planned on the capture thread: the dirty flag needs no other wake-up. */
+    private val tickPlanned = AtomicBoolean(false)
+
+    // Capture thread only.
+    private var tickTimer: Cancellable? = null
+    private var busy = false
+    private var lastStartMs = Long.MIN_VALUE / 2
 
     /** The screen on top (activity, fragment or route), the replay's address. */
     @Volatile
@@ -157,7 +187,7 @@ internal class WireframeRecorder(
             running = true
         }
         onMain { if (running && !paused) resume() }
-        if (debug) log("Traceway: wireframe recorder started (up to ${this.fps}fps)")
+        if (debug) log("Traceway: wireframe recorder started (up to ${this.fps} captures a second)")
     }
 
     override fun stop() {
@@ -193,11 +223,7 @@ internal class WireframeRecorder(
             } finally {
                 synchronized(lock) { pendingResets-- }
             }
-            if (running && !paused) {
-                timer?.cancel()
-                timer = null
-                schedule(immediately = true)
-            }
+            if (running && !paused) captureSoon()
         }
     }
 
@@ -247,50 +273,125 @@ internal class WireframeRecorder(
             observing = true
             source.observe(::onDraw)
         }
-        schedule(immediately = true)
+        captureSoon()
     }
 
     private fun halt() {
-        timer?.cancel()
-        timer = null
+        captureThread.post(0) {
+            tickTimer?.cancel()
+            tickTimer = null
+            tickPlanned.set(false)
+        }
         if (observing) {
             observing = false
             source.stopObserving()
         }
     }
 
-    /** Called on the main thread after the app drew, or when a window appeared. */
+    /**
+     * Called on the main thread after the app drew, or when a window
+     * appeared: marks the screen dirty, nothing more (a wake-up of the
+     * capture thread when it is not looking already).
+     */
     fun onDraw() {
-        if (running && !paused) schedule(immediately = false)
+        if (running && !paused) markDirty()
     }
 
-    private fun schedule(immediately: Boolean) {
-        if (timer != null || !running || paused) return
-        val wait = if (immediately) 0L else lastCaptureMs + intervalMs - clock()
-        timer = mainThread.post(if (wait < 0) 0 else wait) { captureNow() }
+    private fun markDirty() {
+        dirty = true
+        if (tickPlanned.compareAndSet(false, true)) captureThread.post(0) { tick() }
     }
 
-    private fun captureNow() {
-        timer = null
+    /** A capture as soon as the capture thread can (back from the background, a reset): the screen is dirty. */
+    private fun captureSoon() {
+        dirty = true
+        tickPlanned.set(true)
+        captureThread.post(0) { tick(force = true) }
+    }
+
+    /** Capture thread: the next look in [delayMs], in place of any planned. */
+    private fun plan(delayMs: Long) {
+        tickPlanned.set(true)
+        tickTimer?.cancel()
+        tickTimer = captureThread.post(delayMs) { tick() }
+    }
+
+    /**
+     * Capture thread: captures a dirty screen, or drops the tick, or stops
+     * looking while nothing changes. A capture starts no sooner than the
+     * interval after the last one, unless [force]d (back from the
+     * background, a reset).
+     */
+    private fun tick(force: Boolean = false) {
+        tickTimer?.cancel()
+        tickTimer = null
+        // Cleared before the dirty flag is read: a draw from now on wakes the thread again.
+        tickPlanned.set(false)
         if (!running || paused) return
         val now = clock()
-        lastCaptureMs = now
-        val started = System.nanoTime()
-        try {
-            val frame = source.capture(now, screenName?.invoke())
-            captureNanos += System.nanoTime() - started
-            captures++
-            if (frame != null) push(frame)
-        } catch (t: Throwable) {
-            captureNanos += System.nanoTime() - started
-            // A view the walk does not expect costs this frame, never the app.
-            try {
-                source.reset()
-            } catch (_: Throwable) {
+        if (!force) {
+            val wait = lastStartMs + pacer.intervalMs - now
+            if (wait > 0) {
+                plan(wait)
+                return
             }
-            if (debug) log("Traceway: wireframe capture error: $t")
+        }
+        val decision = pacer.tick(now, dirty, busy)
+        if (decision == CapturePacer.Tick.CLEAN) return
+        if (decision == CapturePacer.Tick.CAPTURE) {
+            dirty = false
+            busy = true
+            lastStartMs = now
+            val startNanos = nanos()
+            // The one main-thread hop of a capture, after the frame the main thread is in.
+            mainThread.post(0) { read(now, startNanos) }
+        }
+        // A capture running, or a tick dropped while the screen is still dirty: look again after the interval.
+        plan(pacer.intervalMs)
+    }
+
+    /** Main thread: reads the screen as it is now into a frame (immutable); the rest is the capture thread's. */
+    private fun read(startMs: Long, startNanos: Long) {
+        var frame: WireframeFrame? = null
+        var readNanos = 0L
+        if (running && !paused) {
+            val t0 = nanos()
+            try {
+                frame = source.capture(clock(), screenName?.invoke())
+            } catch (t: Throwable) {
+                // A view the walk does not expect costs this frame, never the app.
+                try {
+                    source.reset()
+                } catch (_: Throwable) {
+                }
+                if (debug) log("Traceway: wireframe capture error: $t")
+            }
+            readNanos = nanos() - t0
+        }
+        captureThread.post(0) { finish(frame, startMs, readNanos, startNanos) }
+    }
+
+    /** Capture thread: keeps the frame and times the capture. */
+    private fun finish(frame: WireframeFrame?, startMs: Long, readNanos: Long, startNanos: Long) {
+        busy = false
+        if (frame != null) push(frame)
+        pacer.captured(startMs, readNanos, nanos() - startNanos)
+        if (debug && pacer.captures % 200 == 0L) {
+            val (main, total) = pacer.averagesMs()
+            log(
+                "Traceway: wireframe pacing: main thread ${"%.2f".format(java.util.Locale.US, main)} ms, " +
+                    "total ${"%.2f".format(java.util.Locale.US, total)} ms per capture on average; " +
+                    "${pacer.medianRate()} captures a second (median), ${pacer.dropped} ticks dropped, " +
+                    "every ${pacer.intervalMs} ms now",
+            )
         }
     }
+
+    /** The session's capture report: the median captures a second and the ticks dropped. */
+    fun captureReport(): Map<String, Any> = linkedMapOf(
+        "traceway.replay.capture_rate" to pacer.medianRate(),
+        "traceway.replay.dropped_captures" to pacer.dropped,
+    )
 
     /** Adds a frame the source made; tests call it with frames of their own. */
     fun push(frame: WireframeFrame) {
@@ -316,8 +417,11 @@ internal class WireframeRecorder(
 
     // ---- pointers -----------------------------------------------------------
 
-    override fun pointerDown(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) =
+    override fun pointerDown(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {
         addPointer(WireframePointer(WireframePointer.Kind.DOWN, xDp, yDp, clock(), touch))
+        // A touch usually changes the screen.
+        if (running && !paused) markDirty()
+    }
 
     override fun pointerMove(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {
         val now = clock()
@@ -330,6 +434,7 @@ internal class WireframeRecorder(
     override fun pointerUp(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean, tap: Boolean) {
         lastMoveMs.remove(pointerId)
         addPointer(WireframePointer(if (tap) WireframePointer.Kind.TAP else WireframePointer.Kind.UP, xDp, yDp, clock(), touch))
+        if (running && !paused) markDirty()
     }
 
     override fun pointerCancel(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {
@@ -443,11 +548,11 @@ internal class WireframeRecorder(
         }
         val bytes = Json.stringify(events).length
         if (debug) {
-            val n = captures
-            val average = if (n == 0) 0.0 else captureNanos / n.toDouble() / 1e6
+            val (main, total) = pacer.averagesMs()
             log(
                 "Traceway: wireframe clip of ${events.size} events, ${bytes / 1024}KB, " +
-                    "${(end - start) / 1000.0}s (${String.format(java.util.Locale.US, "%.2f", average)} ms per capture over $n)",
+                    "${(end - start) / 1000.0}s (${String.format(java.util.Locale.US, "%.2f", main)} ms on the main thread, " +
+                    "${String.format(java.util.Locale.US, "%.2f", total)} ms in all per capture over ${pacer.captures})",
             )
         }
         return SessionRecordingPayload(
@@ -459,9 +564,9 @@ internal class WireframeRecorder(
         )
     }
 
-    /** Average time a capture took, in milliseconds; for the debug log and tests. */
+    /** Average main-thread time of a capture, in milliseconds; for the debug log and tests. */
     val averageCaptureMs: Double
-        get() = if (captures == 0) 0.0 else captureNanos / captures.toDouble() / 1e6
+        get() = pacer.averagesMs().first
 
     companion object {
         private const val MAX_POINTERS = 4000
@@ -481,7 +586,7 @@ internal class WireframeRecorder(
             clock: () -> Long = System::currentTimeMillis,
         ): WireframeRecorder {
             val source = ViewFrameSource(WireframeRoots(), context.applicationContext ?: context, debug)
-            return WireframeRecorder(maxFrames, fps, source, AndroidMainThread, clock, debug)
+            return WireframeRecorder(maxFrames, fps, source, AndroidMainThread, clock, debug, captureThread = CaptureThread)
         }
 
         private fun event(type: Int, data: Map<String, Any?>, timestamp: Long): Map<String, Any?> =

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, copyFi
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseSampleBlocks, cpuFromBlocks, parseGfxinfo, frameMetrics, parseMeminfo, captureTimes, markers, median } from './raw.mjs';
+import { parseSampleBlocks, cpuFromBlocks, parseGfxinfo, frameMetrics, parseMeminfo, captureTimes, capturePacing, markers, median } from './raw.mjs';
 import { buildScreen } from './screen.mjs';
 
 const readJson = (f, d = null) => (existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : d);
@@ -106,6 +106,9 @@ export function collectRun(rawDir, shellDir, outDir, ctx = {}) {
   copyIf(join(rawDir, 'driver.log'), join(outDir, 'driver.log'));
   const caps = captureTimes(appLog);
   if (caps.length) metrics['M-SDK-4'] = { avgMs: +(caps.reduce((a, c) => a + c.ms, 0) / caps.length).toFixed(2), reports: caps.length, views: median(caps.map((c) => c.views)) };
+  // Since the capture rules: the main-thread read and the whole capture apart, the rate and the dropped ticks.
+  const pacing = capturePacing(appLog);
+  if (pacing) metrics['M-SDK-4'] = { ...(metrics['M-SDK-4'] || {}), ...pacing };
   const marks = markers(appLog);
 
   // The probe: frame intervals as µs.

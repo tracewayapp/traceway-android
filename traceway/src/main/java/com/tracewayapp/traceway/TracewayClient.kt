@@ -99,6 +99,7 @@ import com.tracewayapp.traceway.replay.ReplayController
 import com.tracewayapp.traceway.replay.ReplaySource
 import com.tracewayapp.traceway.session.SessionInfo
 import com.tracewayapp.traceway.session.SessionManager
+import com.tracewayapp.traceway.wireframe.CapturePacer
 import com.tracewayapp.traceway.wireframe.ImageBudget
 import com.tracewayapp.traceway.wireframe.WireframeRecorder
 import com.tracewayapp.traceway.wireframe.attach
@@ -517,7 +518,7 @@ class TracewayClient private constructor(
             spoolDirectory = recoveryDirectory?.let { File(it, "recordings") },
         )
         // A streamed segment must leave before the frame ring wraps.
-        val fps = options.fps.coerceIn(1, 30)
+        val fps = CapturePacer.clampFps(options.fps)
         val ringMs = maxOf(1, options.maxBufferFrames) * 1000L / fps
         replay = ReplayController(
             transport = recordings,
@@ -612,10 +613,13 @@ class TracewayClient private constructor(
 
         if (recordsScreen) {
             step("replay") {
+                if (options.fps > CapturePacer.MAX_FPS) {
+                    debugLog("fps ${options.fps} is clamped: the wireframe captures at most ${CapturePacer.MAX_FPS} times a second")
+                }
                 val recorder = WireframeRecorder.create(
                     app,
                     maxFrames = options.maxBufferFrames,
-                    fps = options.fps.coerceIn(1, 30),
+                    fps = CapturePacer.clampFps(options.fps),
                     debug = options.debug,
                     clock = scheduler::now,
                 )
@@ -2308,6 +2312,8 @@ class TracewayClient private constructor(
         out["traceway.replay.failed_segments"] = recordings.failedSegments.toLong()
         out["traceway.context.evicted"] = buffer.evictedCount.toLong()
         out["traceway.error.suppressed_total"] = synchronized(healthLock) { suppressedTotal }
+        // How the wireframe captured: its median rate and the ticks it dropped to stay current.
+        (screenRecorder as? WireframeRecorder)?.captureReport()?.let { out.putAll(it) }
         return out
     }
 
@@ -2325,6 +2331,7 @@ class TracewayClient private constructor(
             persisted?.clearRestored()
             // Its pictures are recorded again, against its own image budget.
             (screenRecorder as? WireframeRecorder)?.images?.newSession()
+            (screenRecorder as? WireframeRecorder)?.pacer?.resetStats()
         }
         triggers.resetSession()
         val limits = store.get("triggerLimits").asJsonObject()
