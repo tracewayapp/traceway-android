@@ -150,6 +150,13 @@ internal class WireframeRecorder(
     @Volatile
     private var lastDirtyMs = 0L
 
+    /**
+     * A touch moved the screen (a scroll, a fling) since it was last captured at rest: the next rest earns one
+     * capture at once. A screen that redraws on its own (a ticking chart) never earns one.
+     */
+    @Volatile
+    private var settleArmed = false
+
     // Capture thread only.
     private var tickTimer: Cancellable? = null
     private var busy = false
@@ -339,7 +346,7 @@ internal class WireframeRecorder(
             if (wait > 0) {
                 // Backed off while the screen moved (a fling): once it has come to rest, one capture shows where,
                 // at the full rate's spacing, rather than up to a second later.
-                val atRest = dirty && now - lastDirtyMs >= SETTLE_MS && now - lastStartMs >= pacer.minIntervalMs
+                val atRest = settleArmed && dirty && now - lastDirtyMs >= SETTLE_MS && now - lastStartMs >= pacer.minIntervalMs
                 if (!atRest) {
                     // Nothing to capture: a draw wakes the thread again.
                     if (dirty) plan(minOf(wait, SETTLE_MS))
@@ -350,6 +357,8 @@ internal class WireframeRecorder(
         val decision = pacer.tick(now, dirty, busy)
         if (decision == CapturePacer.Tick.CLEAN) return
         if (decision == CapturePacer.Tick.CAPTURE) {
+            // Captured at rest: the motion a touch started is recorded where it ended.
+            if (now - lastDirtyMs >= SETTLE_MS) settleArmed = false
             dirty = false
             busy = true
             lastStartMs = now
@@ -431,8 +440,11 @@ internal class WireframeRecorder(
 
     override fun pointerDown(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {
         addPointer(WireframePointer(WireframePointer.Kind.DOWN, xDp, yDp, clock(), touch))
-        // A touch usually changes the screen.
-        if (running && !paused) markDirty()
+        // A touch usually changes the screen, and what it moves deserves a capture where it comes to rest.
+        if (running && !paused) {
+            settleArmed = true
+            markDirty()
+        }
     }
 
     override fun pointerMove(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {
@@ -446,7 +458,10 @@ internal class WireframeRecorder(
     override fun pointerUp(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean, tap: Boolean) {
         lastMoveMs.remove(pointerId)
         addPointer(WireframePointer(if (tap) WireframePointer.Kind.TAP else WireframePointer.Kind.UP, xDp, yDp, clock(), touch))
-        if (running && !paused) markDirty()
+        if (running && !paused) {
+            settleArmed = true
+            markDirty()
+        }
     }
 
     override fun pointerCancel(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {

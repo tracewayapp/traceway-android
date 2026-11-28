@@ -163,31 +163,35 @@ class CapturePacerTest {
         assertEquals("on the latest screen", 2, recorder.bufferedFrameCount)
     }
 
+    /** A screen whose reads are slow (20 ms of main-thread time, as a big list on the emulator): the pacer backs off. */
+    private inner class SlowScreen : WireframeFrameSource by FakeSource() {
+        var onDraw: (() -> Unit)? = null
+        var shown = rows.screen(0)
+        val reads = ArrayList<Long>()
+        override fun observe(onDraw: () -> Unit) {
+            this.onDraw = onDraw
+        }
+
+        override fun stopObserving() {
+            onDraw = null
+        }
+
+        override fun capture(timestampMs: Long, href: String?): WireframeFrame {
+            reads.add(timestampMs)
+            scheduler.nowMs += 20
+            return WireframeFrame(shown, 400f, 800f, timestampMs, href)
+        }
+    }
+
     @Test
     fun aScreenThatComesToRestIsCapturedAtOnceEvenWhenTheRateIsLowered() {
-        val screen = object : WireframeFrameSource by FakeSource() {
-            var onDraw: (() -> Unit)? = null
-            var shown = rows.screen(0)
-            val reads = ArrayList<Long>()
-            override fun observe(onDraw: () -> Unit) {
-                this.onDraw = onDraw
-            }
-
-            override fun stopObserving() {
-                onDraw = null
-            }
-
-            override fun capture(timestampMs: Long, href: String?): WireframeFrame {
-                reads.add(timestampMs)
-                // A slow read while the list flings (over 8 ms of main-thread time): the pacer backs off.
-                scheduler.nowMs += 20
-                return WireframeFrame(shown, 400f, 800f, timestampMs, href)
-            }
-        }
+        val screen = SlowScreen()
         val recorder = WireframeRecorder(500, 5, screen, ManualMainThread(scheduler), scheduler::now)
         recorder.start()
         scheduler.runDue()
-        // A fling: a new frame every 16 ms for 1.5 s.
+        // A fling: the finger goes down and up, then a new frame every 16 ms for 1.5 s.
+        recorder.pointerDown(1, 200f, 600f, touch = true)
+        recorder.pointerUp(1, 200f, 200f, touch = true, tap = false)
         var i = 0
         val flingEnds = scheduler.now() + 1500
         while (scheduler.now() < flingEnds) {
@@ -202,6 +206,26 @@ class CapturePacerTest {
         val settle = screen.reads.drop(before)
         assertEquals("one capture once the list is at rest: $settle", 1, settle.size)
         assertTrue("${settle.first() - stopped} ms after the last frame", settle.first() - stopped in 100L..400L)
+    }
+
+    @Test
+    fun aScreenThatRedrawsOnItsOwnKeepsTheLoweredRate() {
+        val screen = SlowScreen()
+        val recorder = WireframeRecorder(500, 5, screen, ManualMainThread(scheduler), scheduler::now)
+        recorder.start()
+        scheduler.runDue()
+        // A price ticks every 400 ms: between ticks nothing draws for longer than the rest a scroll ends in, but
+        // nothing was touched, so it is not a scroll coming to rest.
+        val start = scheduler.now()
+        var i = 0
+        while (scheduler.now() < start + 8000) {
+            screen.shown = rows.screen(++i % 9)
+            screen.onDraw?.invoke()
+            scheduler.advance(400)
+        }
+        assertEquals(1000L, recorder.pacer.intervalMs)
+        val inLastFive = screen.reads.count { it >= start + 3000 }
+        assertTrue("$inLastFive captures in the last 5 s: ${screen.reads.map { it - start }}", inLastFive <= 6)
     }
 
     @Test
