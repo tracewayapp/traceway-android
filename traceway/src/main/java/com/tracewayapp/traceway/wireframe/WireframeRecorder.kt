@@ -357,8 +357,9 @@ internal class WireframeRecorder(
             // The one main-thread hop of a capture, after the frame the main thread is in.
             mainThread.post(0) { read(now, startNanos) }
         }
-        // A capture running, or a tick dropped while the screen is still dirty: look again after the interval.
-        plan(pacer.intervalMs)
+        // A capture running, or a tick dropped while the screen is still dirty: look again after the interval,
+        // or sooner while it is a long one, for the moment the screen comes to rest.
+        plan(minOf(pacer.intervalMs, SETTLE_MS))
     }
 
     /** Main thread: reads the screen as it is now into a frame (immutable); the rest is the capture thread's. */
