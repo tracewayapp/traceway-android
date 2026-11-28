@@ -146,6 +146,10 @@ internal class WireframeRecorder(
     /** A tick is planned on the capture thread: the dirty flag needs no other wake-up. */
     private val tickPlanned = AtomicBoolean(false)
 
+    /** When the screen was last marked dirty: it is at rest once nothing has marked it for [SETTLE_MS]. */
+    @Volatile
+    private var lastDirtyMs = 0L
+
     // Capture thread only.
     private var tickTimer: Cancellable? = null
     private var busy = false
@@ -298,6 +302,7 @@ internal class WireframeRecorder(
     }
 
     private fun markDirty() {
+        lastDirtyMs = clock()
         dirty = true
         if (tickPlanned.compareAndSet(false, true)) captureThread.post(0) { tick() }
     }
@@ -332,8 +337,14 @@ internal class WireframeRecorder(
         if (!force) {
             val wait = lastStartMs + pacer.intervalMs - now
             if (wait > 0) {
-                plan(wait)
-                return
+                // Backed off while the screen moved (a fling): once it has come to rest, one capture shows where,
+                // at the full rate's spacing, rather than up to a second later.
+                val atRest = dirty && now - lastDirtyMs >= SETTLE_MS && now - lastStartMs >= pacer.minIntervalMs
+                if (!atRest) {
+                    // Nothing to capture: a draw wakes the thread again.
+                    if (dirty) plan(minOf(wait, SETTLE_MS))
+                    return
+                }
             }
         }
         val decision = pacer.tick(now, dirty, busy)
@@ -571,6 +582,9 @@ internal class WireframeRecorder(
     companion object {
         private const val MAX_POINTERS = 4000
         private const val MOVE_INTERVAL_MS = 50L
+
+        /** A screen nothing marked dirty for this long is at rest (a scroll that settled). */
+        const val SETTLE_MS = 150L
 
         /**
          * The recorder of this app's windows on the device. Call [attach]

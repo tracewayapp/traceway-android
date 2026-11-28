@@ -164,6 +164,47 @@ class CapturePacerTest {
     }
 
     @Test
+    fun aScreenThatComesToRestIsCapturedAtOnceEvenWhenTheRateIsLowered() {
+        val screen = object : WireframeFrameSource by FakeSource() {
+            var onDraw: (() -> Unit)? = null
+            var shown = rows.screen(0)
+            val reads = ArrayList<Long>()
+            override fun observe(onDraw: () -> Unit) {
+                this.onDraw = onDraw
+            }
+
+            override fun stopObserving() {
+                onDraw = null
+            }
+
+            override fun capture(timestampMs: Long, href: String?): WireframeFrame {
+                reads.add(timestampMs)
+                // A slow read while the list flings (over 8 ms of main-thread time): the pacer backs off.
+                scheduler.nowMs += 20
+                return WireframeFrame(shown, 400f, 800f, timestampMs, href)
+            }
+        }
+        val recorder = WireframeRecorder(500, 5, screen, ManualMainThread(scheduler), scheduler::now)
+        recorder.start()
+        scheduler.runDue()
+        // A fling: a new frame every 16 ms for 1.5 s.
+        var i = 0
+        val flingEnds = scheduler.now() + 1500
+        while (scheduler.now() < flingEnds) {
+            screen.shown = rows.screen(++i % 9)
+            screen.onDraw?.invoke()
+            scheduler.advance(16)
+        }
+        assertEquals("backed off to one capture a second", 1000L, recorder.pacer.intervalMs)
+        val stopped = scheduler.now()
+        val before = screen.reads.size
+        scheduler.advance(2000)
+        val settle = screen.reads.drop(before)
+        assertEquals("one capture once the list is at rest: $settle", 1, settle.size)
+        assertTrue("${settle.first() - stopped} ms after the last frame", settle.first() - stopped in 100L..400L)
+    }
+
+    @Test
     fun slowCapturesLowerTheRateToOneASecondAndFastOnesRestoreIt() {
         val pacer = CapturePacer()
         assertEquals(200L, pacer.intervalMs)
