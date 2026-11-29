@@ -66,6 +66,12 @@ internal class ReplayController(
     /** A segment of the stream was cut since it started: from then on only windows with changes are uploaded. */
     private var streamed = false
 
+    /**
+     * The session the stream runs for: the one current when stream mode was applied, or the first to start after.
+     * A session that starts while the one before it streamed is not streaming until [apply] says so.
+     */
+    private var streamSession: String? = null
+
     private val encodeLock = Object()
     private var encoding = 0
     private val idleWaiters = ArrayList<() -> Unit>()
@@ -105,12 +111,14 @@ internal class ReplayController(
         }
         val effective = if (mode == Mode.STREAM && !sessionSampled) Mode.BUFFER else mode
         val previous = this.mode
-        if (previous == Mode.STREAM && effective != Mode.STREAM) {
+        if (previous == Mode.STREAM && effective != Mode.STREAM && sessionId() == streamSession) {
             // What was recorded since the last segment still belongs to the
-            // session that was streaming.
+            // session that was streaming. A session that started since, and
+            // does not stream (it is outside the sample), uploads nothing.
             cutSegment()
         }
         this.mode = effective
+        streamSession = if (effective == Mode.STREAM) sessionId() else null
         if (effective == Mode.STREAM && previous != Mode.STREAM) {
             val now = scheduler.now()
             val cursor = sessionCursor
@@ -328,6 +336,8 @@ internal class ReplayController(
     fun onSessionStart() {
         sessionCursor = if (mode == Mode.STREAM) scheduler.now() else null
         streamed = false
+        // Stream mode applied before there was a session is this one's.
+        if (mode == Mode.STREAM && streamSession == null) streamSession = sessionId()
     }
 
     /** The app went to the background and may be killed there: a streaming session uploads what it has. */

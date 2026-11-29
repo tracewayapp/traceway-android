@@ -430,6 +430,68 @@ class ReplayControllerTest {
     }
 
     @Test
+    fun aSessionOutsideTheReplaySampleUploadsNothingWhenItFollowsAStreamedOne() {
+        val scheduler = ManualScheduler()
+        val source = FakeReplaySource()
+        val c = controller(scheduler)
+        c.attach(source)
+        c.apply(Mode.STREAM, maxAgeMs = 600_000)
+        scheduler.advance(3000)
+        // The streamed session ends and the next one starts; that it is outside replay.sessionSampleRate is applied
+        // a moment later, while the controller still streams.
+        session = null
+        c.onSessionEnd("s1")
+        session = "s2"
+        c.onSessionStart()
+        scheduler.advance(1)
+        c.apply(Mode.STREAM, maxAgeMs = 600_000, sessionSampled = false)
+        assertTrue(c.drainBlocking(1000))
+        assertEquals(Mode.BUFFER, c.mode)
+        assertEquals("only the streamed session's last segment", listOf("s1_0"), source.captures.map { it.clipId })
+        assertTrue(segments().none { it["sessionId"] == "s2" })
+
+        // A session inside the sample streams from its start, and its last seconds go up when streaming ends.
+        session = null
+        c.onSessionEnd("s2")
+        session = "s3"
+        index = 0
+        c.onSessionStart()
+        scheduler.advance(1)
+        val started = scheduler.now()
+        c.apply(Mode.STREAM, maxAgeMs = 600_000)
+        scheduler.advance(8000)
+        scheduler.advance(2000)
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        assertTrue(c.drainBlocking(1000))
+        val third = source.captures.filter { it.clipId.startsWith("s3") }
+        assertEquals(listOf("s3_0", "s3_1"), third.map { it.clipId })
+        assertEquals(started, third.first().since)
+        assertEquals(scheduler.now(), third.last().until)
+    }
+
+    @Test
+    fun leavingAScreenAtRestStillStreamsTheAppGoingAway() {
+        val scheduler = ManualScheduler()
+        val frames = FakeSource().apply { screen = RowScreens().screen(5) }
+        val recorder = WireframeRecorder(150, 5, frames, ManualMainThread(scheduler), scheduler::now)
+        val c = controller(scheduler, segmentMs = 10_000)
+        c.attach(recorder)
+        c.apply(Mode.STREAM, maxAgeMs = 600_000)
+        scheduler.advance(25_000)
+        assertTrue(c.drainBlocking(1000))
+        assertEquals("the first segment, then a screen at rest", 1, segments().size)
+        // The user leaves: the recorder's own activity callbacks put the away screen in the ring when the last
+        // activity stops, and the SDK hears of the background a moment later (AppLifecycle waits 300 ms).
+        recorder.setForeground(false)
+        scheduler.advance(300)
+        c.onPaused()
+        assertTrue(c.drainBlocking(1000))
+        val after = segments()
+        assertEquals("the cut on the way out is uploaded", 2, after.size)
+        assertTrue("with the app going away", after[1]["events"].toString().contains("App in the background"))
+    }
+
+    @Test
     fun theSegmentCutWhenStreamingEndsWithStricterMaskingIsNotUploaded() {
         val scheduler = ManualScheduler()
         val frames = FakeSource().apply {
