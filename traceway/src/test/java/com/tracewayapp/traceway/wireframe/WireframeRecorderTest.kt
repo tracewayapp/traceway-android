@@ -157,8 +157,9 @@ class WireframeRecorderTest {
     }
 
     @Test
-    fun `captures after draws, at most fps a second, and not while nothing draws`() {
+    fun `captures after draws, at most 5 a second, and not while nothing draws`() {
         source.screen = rows.screen(0)
+        // Asked for 10 a second: the most the SDK captures is 5.
         val recorder = recorder(maxFrames = 500, fps = 10)
         recorder.start()
         scheduler.runDue()
@@ -173,7 +174,7 @@ class WireframeRecorderTest {
             scheduler.advance(16)
         }
         val captured = source.captures - 1
-        assertTrue("captured $captured times", captured in 18..21)
+        assertTrue("captured $captured times", captured in 9..11)
         assertNotNull(recorder.captureRecording("c"))
     }
 
@@ -450,9 +451,11 @@ class WireframeRecorderTest {
 
     @Test
     fun `the frame rate and the ring are clamped`() {
-        assertEquals(1, recorder(fps = 0).fps)
-        assertEquals(30, recorder(fps = 60).fps)
-        assertEquals(10, WireframeRecorder(50, source = source, mainThread = ManualMainThread(scheduler), clock = scheduler::now).fps)
+        // At most 5 captures a second (CAPTURE-RULES); 0 or less is the default, 5.
+        assertEquals(5, recorder(fps = 0).fps)
+        assertEquals(5, recorder(fps = 60).fps)
+        assertEquals(2, recorder(fps = 2).fps)
+        assertEquals(5, WireframeRecorder(50, source = source, mainThread = ManualMainThread(scheduler), clock = scheduler::now).fps)
         val tiny = recorder(maxFrames = 0)
         for (i in 0 until 4) {
             scheduler.advance(100)

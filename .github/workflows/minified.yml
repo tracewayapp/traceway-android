@@ -8,8 +8,8 @@ name: Minified app (R8)
 on:
   push:
     branches: [main, v2]
+  # Every pull request, a stacked one (based on another branch) too.
   pull_request:
-    branches: [main, v2]
   workflow_dispatch:
 
 permissions:

@@ -927,6 +927,26 @@ class TracewayClientTest {
     }
 
     @Test
+    fun sessionEventsReportTheCaptureRateAndTheDroppedCaptures() {
+        val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
+        val frames = FakeSource()
+        val recorder = WireframeRecorder(50, 10, frames, ManualMainThread(scheduler), scheduler::now)
+        client.setReplaySource(recorder)
+        val rows = com.tracewayapp.traceway.wireframe.RowScreens()
+        // Three seconds of a screen that changes on every frame.
+        for (i in 0 until 190) {
+            frames.screen = rows.screen(i % 5)
+            frames.draw()
+            scheduler.advance(16)
+        }
+        client.simulateLifecycle(foreground = false)
+        client.flush(2000)
+        val update = named("traceway.session.update").last { it.attr("session.id") == client.currentSessionId }
+        assertEquals("the median captures a second, at most 5", 5.0, update.attr("traceway.replay.capture_rate"))
+        assertEquals(0L, update.attr("traceway.replay.dropped_captures"))
+    }
+
+    @Test
     fun aKilledAppsSessionIsEndedAtTheNextLaunchWithWhatItUsed() {
         val dir = tmp.newFolder("state")
         val options = TracewayOptions(screenCapture = true, recordAllSessions = true, attributes = mapOf("user.id" to "ada"))

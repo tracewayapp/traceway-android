@@ -155,7 +155,8 @@ class WireframeSampleClipTest {
         scheduler.runDue()
         checkpoints["a-initial"] = scheduler.now()
         for (i in 1..20) {
-            scheduler.advance(100)
+            // A change every 200 ms: each is captured at 5 captures a second.
+            scheduler.advance(200)
             source.screen = screen(i * 15f, checked = i > 10, progress = 0.2f + i * 0.03f, dialog = false)
             source.draw()
             if (i == 6) {

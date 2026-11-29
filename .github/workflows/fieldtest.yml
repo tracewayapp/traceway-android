@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'build | s0 | smoke | plan | evidence | startup'
+        description: 'build | s0 | smoke | plan | evidence | startup | quick (one job: each scenario once per variant, in the listed order, no warm-up)'
         required: true
         default: build
         type: choice
-        options: [build, s0, smoke, plan, evidence, startup]
+        options: [build, s0, smoke, plan, evidence, startup, quick]
       scenarios:
         description: 'Scenarios, comma separated (plan, evidence): one job each'
         required: false
@@ -126,6 +126,9 @@ jobs:
             const whole = ` --plan-scenarios ${list(e.SCENARIOS).join(",")}` + (e.EXTRA ? ` --extra ${e.EXTRA}` : "") + (e.WARMUP_VARIANTS ? ` --warmup-variants ${e.WARMUP_VARIANTS}` : "");
             if (e.MODE === "plan") jobs = list(e.SCENARIOS).map((s) => ({ name: s, plan: plan(s, e.VARIANTS, e.REPS, 1) + whole, evidence: list(e.EVIDENCE).map((v) => `${s}:${v}`).join(","), startup: "" }));
             if (e.MODE === "evidence") jobs = list(e.SCENARIOS).map((s) => ({ name: `${s}-evidence`, plan: "", evidence: list(e.EVIDENCE || "stream-img").map((v) => `${s}:${v}`).join(","), startup: "" }));
+            // quick: one runner plays every variant once, one after another in the listed order (off, then core, then
+            // stream-img), so they stay comparable; no warm-up and no repeat, so the job keeps to its length.
+            if (e.MODE === "quick") jobs = [{ name: `quick-${list(e.SCENARIOS).join("+")}`, plan: plan(list(e.SCENARIOS).join(","), e.VARIANTS, 1, 0) + ` --plan-scenarios ${list(e.SCENARIOS).join(",")} --fixed-order --no-repeat`, evidence: "", startup: "" }];
             if (e.MODE === "startup") jobs = [{ name: "startup", plan: "", evidence: "", startup: e.VARIANTS, repeat: e.REPS }];
             require("fs").appendFileSync(e.GITHUB_OUTPUT, "jobs=" + JSON.stringify(jobs) + "\n");
             console.log(JSON.stringify(jobs, null, 2));
@@ -147,7 +150,9 @@ jobs:
       FM_STARTUP: ${{ matrix.job.startup }}
       FM_STARTUP_REPEAT: ${{ matrix.job.repeat }}
       FM_TARGET: emulator-api34-google_apis-x86_64
-      FM_CAMPAIGN: FT-20261128-1
+      # The full benchmark of the SDK as it ships (every fix and the capture rules), and its quick form; FT-20261128-1
+      # was the field test.
+      FM_CAMPAIGN: ${{ inputs.mode == 'quick' && 'FT-20261129-Q' || 'FT-20261129-B' }}
       FM_KEEP_RAW: ${{ inputs.mode == 'smoke' && '1' || '0' }}
       # relaunch: the run's session is over 60 s after its last activity, and the app opens again 75 s after Home, so
       # the SDK ends it at that start (android-003/004).

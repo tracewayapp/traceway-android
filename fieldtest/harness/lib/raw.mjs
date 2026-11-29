@@ -219,6 +219,18 @@ export function captureTimes(appLog) {
   return out;
 }
 
+/**
+ * M-SDK-4 split (CAPTURE-RULES §5): the SDK's pacing line, "wireframe pacing: main thread X ms, total Y ms per
+ * capture on average; R captures a second (median), D ticks dropped, every I ms now". The last one is the run's.
+ */
+export function capturePacing(appLog) {
+  const re = /wireframe pacing: main thread ([\d.]+) ms, total ([\d.]+) ms per capture on average; ([\d.]+) captures a second \(median\), (\d+) ticks dropped, every (\d+) ms now/g;
+  let m;
+  let last = null;
+  while ((m = re.exec(appLog))) last = { mainMs: Number(m[1]), totalMs: Number(m[2]), rate: Number(m[3]), dropped: Number(m[4]), intervalMs: Number(m[5]) };
+  return last;
+}
+
 /** `FM_*` marker lines from logcat (`-v epoch`): [{ name, epochMs, rest }]. */
 export function markers(appLog) {
   const out = [];

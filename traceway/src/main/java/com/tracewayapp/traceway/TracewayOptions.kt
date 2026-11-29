@@ -79,8 +79,13 @@ data class TracewayOptions @JvmOverloads constructor(
      */
     val replayImages: TracewayImagePolicy? = TracewayImagePolicy.ALWAYS,
 
-    /** Most wireframe frames captured per second (1-30); only frames where something was drawn are captured. */
-    val fps: Int = 10,
+    /**
+     * Most wireframe captures per second, 1 to 5 (a higher value is taken as
+     * 5, 0 or less as the default, 5). Only a screen something was drawn on
+     * is captured, and captures that fall behind lower the rate, down to one
+     * a second.
+     */
+    val fps: Int = 5,
 
     /** Wireframe frames held on the device; the upper bound of every clip. */
     val maxBufferFrames: Int = 150,
