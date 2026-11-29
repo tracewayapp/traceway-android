@@ -617,6 +617,36 @@ class WireframeRecorderTest {
     }
 
     @Test
+    fun `ticks dropped while a slow read is paid back are counted once an interval`() {
+        // The read of the first capture takes 300 ms of the main thread: three seconds of the bank.
+        var slowNanos = 0L
+        val slow = object : WireframeFrameSource by source {
+            override fun capture(timestampMs: Long, href: String?): WireframeFrame? {
+                if (source.captures == 0) slowNanos = 300_000_000L
+                return source.capture(timestampMs, href)
+            }
+        }
+        source.screen = rows.screen(0)
+        val recorder = WireframeRecorder(
+            500, 5, slow, ManualMainThread(scheduler), scheduler::now,
+            nanos = { scheduler.now() * 1_000_000L + slowNanos },
+        )
+        recorder.start()
+        scheduler.runDue()
+        assertEquals(1, source.captures)
+        // The screen goes on redrawing while no capture may start: 2.6 of the three seconds (the read itself took 0.3).
+        for (i in 0 until 165) {
+            source.screen = rows.screen(i % 7)
+            source.draw()
+            scheduler.advance(16)
+        }
+        assertEquals("no capture while the read is paid back", 1, source.captures)
+        // Each dropped tick doubles the interval (400 ms, 800 ms, then a second at most): a tick was due four times,
+        // give or take the one at the edge, not at each of the recorder's looks in between.
+        assertTrue("dropped ${recorder.pacer.dropped}", recorder.pacer.dropped in 3..5)
+    }
+
+    @Test
     fun `the wall clock set back stalls neither the captures nor the clips`() {
         // The wall clock stamps frames and touches; captures are paced on a clock that only goes forward.
         val steady = ManualScheduler()

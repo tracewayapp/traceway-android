@@ -180,6 +180,12 @@ internal class WireframeRecorder(
     private var busy = false
     private var lastStartMs = Long.MIN_VALUE / 2
 
+    /**
+     * When the pacer last dropped a tick with the interval at its longest: the next tick is due an interval after
+     * it. (While the interval still doubles, each dropped tick moves the next one out by itself.)
+     */
+    private var lastDropMs = Long.MIN_VALUE / 2
+
     /** The screen on top (activity, fragment or route), the replay's address. */
     @Volatile
     var screenName: (() -> String?)? = null
@@ -366,11 +372,15 @@ internal class WireframeRecorder(
         if (!running || paused) return
         val now = paceMs()
         if (!force) {
-            val wait = lastStartMs + pacer.intervalMs - now
+            // A tick is due an interval after the last capture started, or after the last tick dropped at the
+            // longest interval: the looks in between (every SETTLE_MS while the interval is a long one) are not
+            // ticks, and are not counted as dropped.
+            val last = maxOf(lastStartMs, lastDropMs)
+            val wait = last + pacer.intervalMs - now
             if (wait > 0) {
                 // Backed off while the screen moved (a fling): once it has come to rest, one capture shows where,
                 // at the full rate's spacing, rather than up to a second later.
-                val atRest = settleArmed && dirty && now - lastDirtyMs >= SETTLE_MS && now - lastStartMs >= pacer.minIntervalMs
+                val atRest = settleArmed && dirty && now - lastDirtyMs >= SETTLE_MS && now - last >= pacer.minIntervalMs
                 if (!atRest) {
                     // Nothing to capture: a draw wakes the thread again.
                     if (dirty) plan(minOf(wait, SETTLE_MS))
@@ -378,6 +388,7 @@ internal class WireframeRecorder(
                 }
             }
         }
+        val interval = pacer.intervalMs
         val decision = pacer.tick(now, dirty, busy)
         if (decision == CapturePacer.Tick.CLEAN) return
         if (decision == CapturePacer.Tick.CAPTURE) {
@@ -389,6 +400,9 @@ internal class WireframeRecorder(
             val startNanos = nanos()
             // The one main-thread hop of a capture, after the frame the main thread is in.
             mainThread.post(0) { read(now, startNanos) }
+        } else if (pacer.intervalMs == interval) {
+            // Dropped, and the interval can grow no further.
+            lastDropMs = now
         }
         // A capture running, or a tick dropped while the screen is still dirty: look again after the interval,
         // or sooner while it is a long one, for the moment the screen comes to rest.
