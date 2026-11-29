@@ -1120,6 +1120,43 @@ class TracewayClientTest {
     }
 
     @Test
+    fun aCrashWithAnEndlessStackTraceIsKeptWithItsFirstAndLastFrames() {
+        val dir = tmp.newFolder("state")
+        var client = start(stateDir = dir, inMemory = false)
+        http.handler = { HttpResponse(0) }
+        // A StackOverflowError: over a hundred thousand frames, megabytes of text.
+        val overflow = StackOverflowError("stack size 8MB")
+        overflow.stackTrace = Array(120_000) { i ->
+            when {
+                i == 0 -> StackTraceElement("com.example.Tree", "deepest", "Tree.kt", 7)
+                i == 119_999 -> StackTraceElement("com.example.Main", "main", "Main.kt", 3)
+                else -> StackTraceElement("com.example.Tree", "descend", "Tree.kt", 12)
+            }
+        }
+        client.simulateCrash(Thread.currentThread(), overflow)
+        client.shutdown(2000)
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        client = start(stateDir = dir, inMemory = false)
+        client.flush(5000)
+        val sent = http.to(LOGS_URL).flatMap { Otlp.logs(it.plain) }
+        val crash = sent.singleOrNull { it.eventName == "exception" }
+        assertNotNull("the crash was kept and sent at the next start: ${sent.map { it.eventName }}", crash)
+        val trace = crash!!.attributes["exception.stacktrace"]!!
+        assertTrue("${trace.length} characters", trace.length <= 100 * 1024)
+        val lines = trace.split('\n')
+        assertEquals("java.lang.StackOverflowError: stack size 8MB", lines.first())
+        assertEquals("\tat com.example.Tree.deepest(Tree.kt:7)", lines[1])
+        assertEquals("the frames that led there", "\tat com.example.Main.main(Main.kt:3)", lines.last())
+        // Every line kept is a whole frame, but the one that says how many were left out.
+        val left = lines.drop(1).single { !it.startsWith("\tat ") }
+        val kept = lines.count { it.startsWith("\tat ") }
+        assertEquals("\t... ${120_000 - kept} frames left out ...", left)
+        assertTrue("frames from both ends: $kept", kept in 500..3000)
+    }
+
+    @Test
     fun aCrashIsNotCollapsedIntoTheReportJustBeforeIt() {
         val client = start()
         val error = IllegalStateException("report and rethrow")

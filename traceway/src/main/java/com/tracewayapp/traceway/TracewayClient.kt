@@ -136,6 +136,9 @@ private const val MAX_GLOBAL_ATTRIBUTES = 64
 private const val MAX_EMIT_DEPTH = 4
 private const val MAX_REQUEST_SPANS = 256
 
+/** The frames kept of a stack trace whose throwable could not be formatted (its own code threw). */
+private const val FALLBACK_STACK_FRAMES = 500
+
 /** How long the crash handler may hold the crashing thread before handing the crash to the platform. */
 private const val CRASH_BUDGET_MS = 2500L
 
@@ -1257,7 +1260,8 @@ class TracewayClient private constructor(
     private fun safeStackTrace(error: Throwable): String = try {
         formatException(error)
     } catch (_: Throwable) {
-        val frames = runCatching { error.stackTrace.joinToString("\n") { "\tat $it" } }.getOrDefault("")
+        // Bounded like the formatter's: the top frames.
+        val frames = runCatching { error.stackTrace.take(FALLBACK_STACK_FRAMES).joinToString("\n") { "\tat $it" } }.getOrDefault("")
         "${error.javaClass.name}\n$frames"
     }
 
