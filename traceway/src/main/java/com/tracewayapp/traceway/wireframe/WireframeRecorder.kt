@@ -614,9 +614,10 @@ internal class WireframeRecorder(
             fps: Int,
             debug: Boolean = false,
             clock: () -> Long = System::currentTimeMillis,
+            captureThread: MainThread = CaptureThread,
         ): WireframeRecorder {
             val source = ViewFrameSource(WireframeRoots(), context.applicationContext ?: context, debug)
-            return WireframeRecorder(maxFrames, fps, source, AndroidMainThread, clock, debug, captureThread = CaptureThread)
+            return WireframeRecorder(maxFrames, fps, source, AndroidMainThread, clock, debug, captureThread = captureThread)
         }
 
         private fun event(type: Int, data: Map<String, Any?>, timestamp: Long): Map<String, Any?> =

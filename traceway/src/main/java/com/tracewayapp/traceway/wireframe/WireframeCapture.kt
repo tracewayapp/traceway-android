@@ -59,8 +59,14 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.ToggleButton
+import com.tracewayapp.traceway.TracewayBoxStyle
 import com.tracewayapp.traceway.TracewayMaskMode
 import com.tracewayapp.traceway.TracewayMasks
+import com.tracewayapp.traceway.TracewaySpanStyle
+import com.tracewayapp.traceway.TracewayTextLayout
+import com.tracewayapp.traceway.TracewayViewDescriber
+import com.tracewayapp.traceway.TracewayViewDescribers
+import com.tracewayapp.traceway.guarded
 import java.util.Arrays
 import java.util.WeakHashMap
 import kotlin.math.max
@@ -99,6 +105,13 @@ import kotlin.math.min
  *   pictures ([WireframeImages]) are style nodes first in the screen.
  * - **diff** and **rrweb events**: [diffScreens] turns two frames into an
  *   rrweb mutation, and [WireframeRecorder] assembles clips of them.
+ *
+ * Views of another toolkit that draw through classes of their own (React
+ * Native's text, backgrounds and images) are read through the app's
+ * [TracewayViewDescriber], when one is set: the text a view draws itself,
+ * the box it paints behind its content and whether it clips, the bitmap of
+ * an image pipeline's drawable, the weight of a span. Without one, nothing
+ * here asks and every view is read as before.
  */
 @SuppressLint("NewApi")
 internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}) {
@@ -147,6 +160,10 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     private val customDraw = HashMap<Class<*>, Boolean>()
     private val single = ArrayList<VNode>(1)
     private var nowMs = 0L
+
+    /** The app's describer for this frame; read once per capture. */
+    private var describer: TracewayViewDescriber? = null
+    private val describedBounds = RectF()
 
     /** Views walked by the last capture, for the debug log. */
     var lastViewCount = 0
@@ -206,6 +223,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         nowMs = timestampMs
         views = 0
         depth = 0
+        describer = TracewayViewDescribers.current
         val first = roots[0].view
         density = first.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
         inv = 1f / density
@@ -502,12 +520,13 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         val rec = rec(v)
         val rl = (left - ox) * inv
         val rt = (top - oy) * inv
+        val drawn = if (describer != null && v !is TextView) describedText(v) else null
         when (v) {
             is ViewGroup -> when {
                 v is WebView -> nativePlaceholder(v, rec, out, rl, rt, w, h, plain, alpha, "Web view")
                 composeRoot(v) -> group(v, rec, out, ox, oy, left, top, w, h, plain, alpha, cl, ct, cr, cb, m, compose = true)
                 isMap(v) -> nativePlaceholder(v, rec, out, rl, rt, w, h, plain, alpha, "Map")
-                else -> group(v, rec, out, ox, oy, left, top, w, h, plain, alpha, cl, ct, cr, cb, m, compose = false)
+                else -> group(v, rec, out, ox, oy, left, top, w, h, plain, alpha, cl, ct, cr, cb, m, compose = false, drawn = drawn)
             }
             is EditText -> field(v, rec, out, rl, rt, w, h, plain, alpha, m)
             is TextView -> text(v, rec, out, rl, rt, w, h, plain, alpha, m)
@@ -516,10 +535,11 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             is AbsSeekBar -> slider(v, rec, out, rl, rt, w, h, plain, alpha, m)
             is ProgressBar -> progress(v, rec, out, rl, rt, w, h, plain, alpha, m)
             is SurfaceView, is TextureView -> nativePlaceholder(v, rec, out, rl, rt, w, h, plain, alpha, nativeLabel(v))
-            else -> if (!v.willNotDraw() && drawsItself(v.javaClass)) {
+            else -> if (drawn == null && !v.willNotDraw() && drawsItself(v.javaClass)) {
                 customDrawing(v, rec, out, rl, rt, w, h, plain, alpha, m)
             } else {
-                box(v, rec, out, rl, rt, w, h, plain, alpha, m)
+                // A view whose drawing is described is not an unknown one: its box and its text.
+                box(v, rec, out, rl, rt, w, h, plain, alpha, m, drawn)
             }
         }
     }
@@ -605,6 +625,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         plain: Boolean, alpha: Float,
         cl: Float, ct: Float, cr: Float, cb: Float, m: Int,
         compose: Boolean,
+        drawn: TracewayTextLayout? = null,
     ) {
         val sx = v.scrollX
         val sy = v.scrollY
@@ -637,10 +658,13 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         val bg = background(v, rec, w, h)
         val fg = foregroundOutline(v)
         val clipsOutline = v.clipToOutline
+        // A described box that clips (CSS overflow: hidden) does so whatever the parent's clipChildren says.
+        val clipsBox = n > 0 && rec.box?.clipsContent == true
         val needsNode = compose || rec.group || rec.wrap || bg || fg != null || alpha < 0.999f || !plain ||
-            (clippedByParent && overflows) || clipsOutline
+            (clippedByParent && overflows) || clipsOutline || clipsBox
         if (!needsNode) {
             // Layout only: the children are placed in the parent's element.
+            if (drawn != null) drawnText(drawn, rec, out, rl, rt, w, h, m)
             tabIndicator(v, rec, out, rl, rt)
             visitChildren(v, out, ox, oy, left, top, cl, ct, cr, cb, m)
             return
@@ -649,6 +673,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         val kids = lists.acquire()
         try {
             if (bg) backgroundNode(v, rec, kids, w, h, m)
+            if (drawn != null) drawnText(drawn, rec, kids, 0f, 0f, w, h, m)
             // The children's space: this element's, or its local space when it is transformed.
             val lx = if (plain) left else 0f
             val ly = if (plain) top else 0f
@@ -661,7 +686,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                 cct = Float.NaN
                 ccr = Float.NaN
                 ccb = Float.NaN
-            } else if (!cl.isNaN() && clippedByParent) {
+            } else if (!cl.isNaN() && (clippedByParent || clipsBox)) {
                 ccl = max(cl, left)
                 cct = max(ct, top)
                 ccr = min(cr, left + w)
@@ -681,6 +706,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             geometry(v, rl, rt, w, h, plain, alpha)
             if (rec.bgKind != Rec.BG_NONE && !bgInset(rec, w, h)) backgroundCss(v, rec, w, h)
             if (clipsOutline) outlineClip(v)
+            else if (clipsBox) boxClip(rec)
             else if (clippedByParent && overflows) sb.append("overflow:hidden;")
             out.add(element(rec, 0, null, kids))
         } finally {
@@ -995,6 +1021,9 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                     styled = true
                     break
                 }
+            } else if (describer != null && describedSpan(s) != null && text.getSpanStart(s) < text.getSpanEnd(s)) {
+                styled = true
+                break
             }
         }
         if (!styled) return false
@@ -1029,6 +1058,13 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                     is ClickableSpan -> {
                         if (linkColor != 0) color = linkColor
                         underline = true
+                    }
+                    else -> if (describer != null) {
+                        val style = describedSpan(s)
+                        if (style != null) {
+                            if (style.weight in 1..1000) weight = style.weight
+                            style.italic?.let { italic = it }
+                        }
                     }
                 }
             }
@@ -1109,7 +1145,8 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     ) {
         val bg = background(v, rec, w, h)
         val d = v.drawable
-        if (!bg && !rec.group && plain && alpha >= 0.999f && !v.clipToOutline) {
+        val clipsBox = rec.box?.clipsContent == true
+        if (!bg && !rec.group && plain && alpha >= 0.999f && !v.clipToOutline && !clipsBox) {
             // Only the picture: its element goes straight into the parent's.
             if (d != null) picture(v, rec, out, d, rl, rt, w, h, m)
             return
@@ -1124,6 +1161,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             geometry(v, rl, rt, w, h, plain, alpha)
             if (rec.bgKind != Rec.BG_NONE && !bgInset(rec, w, h)) backgroundCss(v, rec, w, h)
             if (v.clipToOutline) outlineClip(v)
+            else if (clipsBox) boxClip(rec)
             out.add(element(rec, 0, null, kids))
         } finally {
             lists.release()
@@ -1147,6 +1185,24 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             v.imageMatrix.mapRect(rectF)
         }
         rectF.offset(pl.toFloat(), pt.toFloat())
+        val leaf = unwrap(d)
+        // An image pipeline's own drawable: the app's describer says which bitmap it shows, and where.
+        var described: Bitmap? = null
+        val describer = describer
+        if (describer != null && leaf != null && leaf !is ColorDrawable && leaf !is GradientDrawable &&
+            WireframeImages.bitmapOf(d) == null
+        ) {
+            val bounds = describedBounds
+            bounds.set(rectF)
+            described = guarded<Bitmap?>("describer bitmap", null) { describer.bitmap(v, bounds) }
+            val bw = bounds.width()
+            val bh = bounds.height()
+            if (described != null && bw > 0f && bh > 0f && bw < Float.POSITIVE_INFINITY && bh < Float.POSITIVE_INFINITY &&
+                !bounds.left.isNaN() && !bounds.top.isNaN()
+            ) {
+                rectF.set(bounds)
+            }
+        }
         // Where the whole drawable lands before the view's clip: a recorded picture is sized and offset by it.
         val dl = rectF.left
         val dt = rectF.top
@@ -1162,7 +1218,6 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         val iwPx = rectF.width()
         val ihPx = rectF.height()
         val fade = v.imageAlpha
-        val leaf = unwrap(d)
         val small = iwPx * inv <= ICON_MAX_DP && ihPx * inv <= ICON_MAX_DP
         sb.setLength(0)
         sb.append("left:").appendPx(bl + x * inv).append(";top:").appendPx(bt + y * inv)
@@ -1178,7 +1233,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                 shapeCss(info, info.fill, iwPx, ihPx)
                 out.add(element(rec, 1, null, EMPTY))
             }
-            small && leaf != null && !pictureLike(leaf) -> {
+            described == null && small && leaf != null && !pictureLike(leaf) -> {
                 val color = shapes.dominant(d).takeIf { it != 0 } ?: 0xFF757575.toInt()
                 sb.append("color:").appendColor(color).append(';')
                 val glyph = if (m == MASK_NONE) glyphs.lookup(d, b.width(), b.height(), density) else null
@@ -1189,7 +1244,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                 out.add(element(rec, 1, glyph?.iconClass ?: "ic", EMPTY))
             }
             else -> {
-                val bitmap = if (m == MASK_NONE && images.allowed) WireframeImages.bitmapOf(d) else null
+                val bitmap = if (m == MASK_NONE && images.allowed) described ?: WireframeImages.bitmapOf(d) else null
                 val picture = bitmap?.let { images.lookup(it, dw * inv, dh * inv) }
                 if (picture != null) {
                     sb.append("background-size:").appendPx(dw * inv).append(' ').appendPx(dh * inv)
@@ -1204,21 +1259,25 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     private fun customDrawing(v: View, rec: Rec, out: ArrayList<VNode>, rl: Float, rt: Float, w: Int, h: Int, plain: Boolean, alpha: Float, m: Int) =
         painted(v, rec, out, rl, rt, w, h, plain, alpha, m, custom = true)
 
-    /** Any other view: its background, when it has one. */
-    private fun box(v: View, rec: Rec, out: ArrayList<VNode>, rl: Float, rt: Float, w: Int, h: Int, plain: Boolean, alpha: Float, m: Int) =
-        painted(v, rec, out, rl, rt, w, h, plain, alpha, m, custom = false)
+    /** Any other view: its background, when it has one, and the text it draws itself, when a describer tells it. */
+    private fun box(
+        v: View, rec: Rec, out: ArrayList<VNode>, rl: Float, rt: Float, w: Int, h: Int, plain: Boolean, alpha: Float, m: Int,
+        drawn: TracewayTextLayout? = null,
+    ) = painted(v, rec, out, rl, rt, w, h, plain, alpha, m, custom = false, drawn = drawn)
 
     private fun painted(
         v: View, rec: Rec, out: ArrayList<VNode>, rl: Float, rt: Float, w: Int, h: Int,
         plain: Boolean, alpha: Float, m: Int, custom: Boolean,
+        drawn: TracewayTextLayout? = null,
     ) {
         val bg = background(v, rec, w, h)
         val fg = foregroundOutline(v)
-        if (!bg && fg == null && !custom) return
+        if (!bg && fg == null && !custom && drawn == null) return
         rec.group = true
         val kids = lists.acquire()
         try {
             if (bg) backgroundNode(v, rec, kids, w, h, m)
+            if (drawn != null) drawnText(drawn, rec, kids, 0f, 0f, w, h, m)
             if (fg != null) foregroundNode(rec, kids, fg)
             sb.setLength(0)
             geometry(v, rl, rt, w, h, plain, alpha)
@@ -1568,6 +1627,12 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         rec.bgShape = null
         rec.bgBitmap = null
         rec.bgPictured = false
+        rec.box = null
+        val describer = describer
+        if (describer != null) {
+            val box = guarded<TracewayBoxStyle?>("describer box", null) { describer.box(v) }
+            if (box != null) return describedBox(rec, box, w, h)
+        }
         val d = v.background ?: return false
         val leaf = unwrap(d) ?: return false
         if (leaf is RippleDrawable && contentLayers(leaf) == 0) return false
@@ -1782,6 +1847,117 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                 val info = rec.bgShape ?: return
                 shapeCss(info, rec.bgFill, w.toFloat(), h.toFloat(), elevation, shadow, pictured = rec.bgPictured)
             }
+            Rec.BG_BOX -> {
+                val box = rec.box ?: return
+                sb.appendFill(box.fillColor)
+                boxCorners(box)
+                sb.appendBoxShadows(elevation, shadow, box.borderWidths, box.borderColors, inv)
+            }
+        }
+    }
+
+    // ---- described views --------------------------------------------------------
+
+    /** The text [v] draws itself, as the app's describer tells it; a describer that throws tells nothing. */
+    private fun describedText(v: View): TracewayTextLayout? {
+        val d = describer ?: return null
+        return guarded<TracewayTextLayout?>("describer textLayout", null) { d.textLayout(v) }
+    }
+
+    private fun describedSpan(span: Any): TracewaySpanStyle? {
+        val d = describer ?: return null
+        return guarded<TracewaySpanStyle?>("describer spanStyle", null) { d.spanStyle(span) }
+    }
+
+    /**
+     * Keeps the [box] the app's describer gave for a view, in place of its
+     * background drawable; whether it paints anything. A box that only
+     * clips is kept too: [boxClip] reads it.
+     */
+    private fun describedBox(rec: Rec, box: TracewayBoxStyle, w: Int, h: Int): Boolean {
+        rec.box = box
+        rec.bgL = 0
+        rec.bgT = 0
+        rec.bgR = w
+        rec.bgB = h
+        var paints = !isTransparent(box.fillColor)
+        val widths = box.borderWidths
+        val colors = box.borderColors
+        if (!paints && widths != null && colors != null && widths.size >= 4 && colors.size >= 4) {
+            for (i in 0 until 4) if (widths[i] > 0f && !isTransparent(colors[i])) paints = true
+        }
+        if (!paints) return false
+        rec.bgKind = Rec.BG_BOX
+        return true
+    }
+
+    /** `border-radius` of a described box; its radii are the app's, which CSS scales down where they overlap as the app's toolkit does. */
+    private fun boxCorners(box: TracewayBoxStyle) {
+        val radii = box.cornerRadii ?: return
+        if (radii.size < 8) return
+        for (i in 0 until 8) scratchRadii[i] = radii[i] * inv
+        sb.appendRadii(scratchRadii)
+    }
+
+    /** `overflow:hidden` for a view whose described box clips its content, with its corners when its background did not write them. */
+    private fun boxClip(rec: Rec) {
+        sb.append("overflow:hidden;")
+        if (rec.bgKind != Rec.BG_BOX) rec.box?.let { boxCorners(it) }
+    }
+
+    /**
+     * A text a view draws itself from a layout ([TracewayViewDescriber.textLayout]),
+     * as a box where the layout is drawn: what [addText] makes of a
+     * TextView's layout. ([bl], [bt]) is the view's corner in [out]'s
+     * element, dp; [w] x [h] its size in pixels.
+     */
+    private fun drawnText(t: TracewayTextLayout, rec: Rec, out: ArrayList<VNode>, bl: Float, bt: Float, w: Int, h: Int, m: Int) {
+        val layout = t.layout
+        var shown: CharSequence = layout.text ?: return
+        if (shown.isEmpty()) return
+        val lineCount = max(1, layout.lineCount)
+        val paint = layout.paint ?: return
+        val l = look.reset()
+        l.fontSize = paint.textSize * inv
+        l.lineHeight = layout.height.toFloat() / lineCount * inv
+        l.color = paint.color
+        val tf = paint.typeface
+        l.weight = when {
+            tf != null && Build.VERSION.SDK_INT >= 28 -> tf.weight
+            tf != null && tf.isBold -> 700
+            else -> 400
+        }
+        if (paint.isFakeBoldText && l.weight < 700) l.weight = 700
+        l.italic = (tf != null && tf.isItalic) || paint.textSkewX != 0f
+        l.underline = paint.isUnderlineText
+        l.strike = paint.isStrikeThruText
+        l.letterSpacing = paint.letterSpacing
+        l.monospace = tf == Typeface.MONOSPACE
+        val rtl = layout.getParagraphDirection(0) == Layout.DIR_RIGHT_TO_LEFT
+        l.rtl = rtl
+        l.align = alignOf(layout.alignment, rtl)
+        l.lines = lineCount
+        val ellipsized = layout.getEllipsisCount(lineCount - 1) > 0
+        l.ellipsis = ellipsized
+        l.clipped = ellipsized || t.top + layout.height > h + 1 ||
+            (lineCount == 1 && layout.getLineWidth(0) > layout.width + 1)
+        // A cut text is padded with zero-width fillers where the cut is.
+        if (ellipsized) shown = withoutFillers(shown)
+        val kids = lists.acquire()
+        try {
+            if (m == MASK_BLUR) {
+                tb.setLength(0)
+                kids.add(textNode(rec, DRAWN_TEXT_ROLE + 1, maskText(shown, tb)))
+            } else if (shown !is Spanned || !spans(rec, shown, kids, paint.linkColor.takeIf { it != 0 } ?: l.color)) {
+                kids.add(textNode(rec, DRAWN_TEXT_ROLE + 1, shown))
+            }
+            sb.setLength(0)
+            sb.append("left:").appendPx(bl + t.left * inv).append(";top:").appendPx(bt + t.top * inv)
+                .append(";width:").appendPx(max(0, layout.width) * inv).append(";height:").appendPx(layout.height * inv).append(';')
+            val cls = sb.appendTextCss(l)
+            out.add(element(rec, DRAWN_TEXT_ROLE, cls, kids))
+        } finally {
+            lists.release()
         }
     }
 
@@ -1951,6 +2127,9 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         private const val ICON_ROLE = 10
         private const val TAB_INDICATOR_ROLE = 14
         private const val LABEL_ROLE = 15
+
+        /** The box of a text a view draws itself; the next role is its text. Apart from a scrolled group's 1 and 2. */
+        private const val DRAWN_TEXT_ROLE = 18
         private const val SPAN_ROLE = 20
         private const val MAX_RUNS = 60
 
@@ -2118,6 +2297,9 @@ internal class Rec(@JvmField val id: Int) {
     @JvmField var bgBitmap: android.graphics.Bitmap? = null
     @JvmField var bgPictured = false
 
+    /** What the app's describer said the view paints and clips this frame ([BG_BOX] when it paints); null without one. */
+    @JvmField var box: TracewayBoxStyle? = null
+
     /** Compose only: when the node was last seen, to forget nodes that left. */
     @JvmField var seen = 0
 
@@ -2137,6 +2319,7 @@ internal class Rec(@JvmField val id: Int) {
         const val BG_SHAPE = 2
         const val BG_UNDERLINE = 3
         const val BG_EDGES = 4
+        const val BG_BOX = 5
     }
 }
 

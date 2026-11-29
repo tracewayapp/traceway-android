@@ -186,6 +186,60 @@ internal fun StringBuilder.appendShadows(
     return append(';')
 }
 
+/**
+ * `box-shadow` for a box an app's describer gave: the lift of [elevation]
+ * dp, and its borders as inset shadows. [widths] (pixels, [scale] dp each)
+ * and [colors] are the left, top, right and bottom edge's; four equal edges
+ * are one shadow, which follows rounded corners.
+ */
+internal fun StringBuilder.appendBoxShadows(
+    elevation: Float,
+    shadowColor: Int,
+    widths: FloatArray?,
+    colors: IntArray?,
+    scale: Float,
+): StringBuilder {
+    val lifted = elevation > 0f && !isTransparent(shadowColor)
+    var edges = 0
+    if (widths != null && colors != null && widths.size >= 4 && colors.size >= 4) {
+        for (i in 0 until 4) {
+            if (widths[i] > 0f && widths[i] < Float.POSITIVE_INFINITY && !isTransparent(colors[i])) edges = edges or (1 shl i)
+        }
+    }
+    if (!lifted && edges == 0) return this
+    append("box-shadow:")
+    var first = true
+    if (lifted) {
+        append("0 ").appendPx(elevation * 0.5f).append(' ').appendPx(elevation * 1.6f).append(" 0 ")
+        appendColor(withAlpha(shadowColor, 0.28f))
+        first = false
+    }
+    if (edges != 0 && widths != null && colors != null) {
+        val uniform = edges == 15 && widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3] &&
+            colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3]
+        if (uniform) {
+            if (!first) append(',')
+            append("inset 0 0 0 ").appendPx(widths[0] * scale).append(' ').appendColor(colors[0])
+        } else {
+            for (i in 0 until 4) {
+                if (edges and (1 shl i) == 0) continue
+                if (!first) append(',')
+                first = false
+                val width = widths[i] * scale
+                append("inset ")
+                when (i) {
+                    0 -> appendPx(width).append(" 0")
+                    1 -> append("0 ").appendPx(width)
+                    2 -> appendPx(-width).append(" 0")
+                    else -> append("0 ").appendPx(-width)
+                }
+                append(" 0 0 ").appendColor(colors[i])
+            }
+        }
+    }
+    return append(';')
+}
+
 private fun StringBuilder.appendStops(colors: IntArray, stops: FloatArray?): StringBuilder {
     for (i in colors.indices) {
         if (i > 0) append(',')
