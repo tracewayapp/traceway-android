@@ -47,8 +47,9 @@ internal interface ImageBudget {
  * black). One that still
  * takes more than [MAX_BYTES] at half that size is left out, and so is one
  * that cannot be copied (out of memory; a hardware bitmap before API 28).
- * At most [MAX_COPIES_PER_FRAME] copies per frame and [MAX_PENDING_BYTES]
- * of copies waiting for the encoder; past either, a picture waits for a
+ * At most [MAX_COPIES_PER_FRAME] copies per frame, none started once the
+ * frame's copies took [MAX_COPY_NANOS_PER_FRAME], and [MAX_PENDING_BYTES]
+ * of copies waiting for the encoder; past any of them, a picture waits for a
  * later frame. Until it is ready its view
  * shows the `im` placeholder; then it is a style node first in the screen,
  * `.im.p<N>{background:url(data:…) center/cover no-repeat}`, that the view's
@@ -70,6 +71,8 @@ internal class WireframeImages(
     private val encoder: Executor? = null,
     /** The most bytes one encoded picture may take ([MAX_BYTES]; a test lowers it). */
     private val maxBytes: Int = MAX_BYTES,
+    /** What a frame's copies are timed with; a test's clock. */
+    private val nanos: () -> Long = System::nanoTime,
 ) {
     class Image(
         val cls: String,
@@ -126,6 +129,9 @@ internal class WireframeImages(
     private var nextIndex = 0
     private var copiesThisFrame = 0
 
+    /** The main-thread time this frame's copies took so far. */
+    private var copyNanosThisFrame = 0L
+
     /** Bytes of copies waiting for the encoder; decreased on its thread. */
     private val pendingBytes = AtomicLong()
 
@@ -155,6 +161,7 @@ internal class WireframeImages(
     fun beginCapture(nowMs: Long = System.currentTimeMillis()) {
         this.nowMs = nowMs
         copiesThisFrame = 0
+        copyNanosThisFrame = 0L
         if (newSession) {
             newSession = false
             all.clear()
@@ -205,14 +212,20 @@ internal class WireframeImages(
             if (all.size >= maxImages && !evictLingering() && !evictOldest()) return null
             // Copies are bounded per frame and while the encoder is behind: this picture waits for a later frame.
             val bytes = tw.toLong() * th * 4
-            if (copiesThisFrame >= MAX_COPIES_PER_FRAME || pendingBytes.get() + bytes > MAX_PENDING_BYTES) return null
+            if (copiesThisFrame >= MAX_COPIES_PER_FRAME || copyNanosThisFrame >= MAX_COPY_NANOS_PER_FRAME ||
+                pendingBytes.get() + bytes > MAX_PENDING_BYTES
+            ) {
+                return null
+            }
             copiesThisFrame++
             image = Image("p${nextIndex++}", generation, tw, th, nowMs)
             all.add(image)
             // A pooled bitmap that now holds another picture is a new one.
             known.removeAll { it.generation != generation }
             known.add(image)
+            val t0 = nanos()
             val copy = copyOf(bitmap, tw, th)
+            copyNanosThisFrame += nanos() - t0
             if (copy == null) {
                 image.failed = true
             } else {
@@ -387,6 +400,13 @@ internal class WireframeImages(
 
         /** New copies one frame makes at most, so a screen full of new pictures does not hold up the main thread. */
         const val MAX_COPIES_PER_FRAME = 8
+
+        /**
+         * The main-thread time one frame's copies may take (half a 60 Hz frame): once they have, the pictures
+         * left wait for a later frame. A count alone does not bound it: the copy of a hardware bitmap (what Coil
+         * and Glide decode to by default) is drawn by the GPU and read back, which takes as long as the device does.
+         */
+        const val MAX_COPY_NANOS_PER_FRAME = 8_000_000L
 
         /** Bytes of copies waiting for the encoder at most (seven of the largest). */
         const val MAX_PENDING_BYTES = 4L * 1024 * 1024
