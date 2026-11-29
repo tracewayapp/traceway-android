@@ -118,6 +118,13 @@ internal class WireframeRecorder(
     private val captureThread: MainThread = captureThread ?: if (mainThread === AndroidMainThread) CaptureThread else mainThread
     private val nanos: () -> Long = nanos ?: if (mainThread === AndroidMainThread) System::nanoTime else { { clock() * 1_000_000L } }
 
+    /**
+     * The time captures are paced on, in ms: [nanos], which only goes forward. [clock] is the wall clock, which
+     * stamps frames and touches and may be set back (a time sync, the user): paced on it, no capture would start
+     * until it caught up.
+     */
+    private fun paceMs(): Long = nanos() / 1_000_000L
+
     /** When to capture; owned by the capture thread, read by the session's reports. */
     val pacer = CapturePacer(minIntervalMs = 1000L / this.fps)
 
@@ -146,7 +153,7 @@ internal class WireframeRecorder(
     /** A tick is planned on the capture thread: the dirty flag needs no other wake-up. */
     private val tickPlanned = AtomicBoolean(false)
 
-    /** When the screen was last marked dirty: it is at rest once nothing has marked it for [SETTLE_MS]. */
+    /** When the screen was last marked dirty ([paceMs]): it is at rest once nothing has marked it for [SETTLE_MS]. */
     @Volatile
     private var lastDirtyMs = 0L
 
@@ -309,7 +316,7 @@ internal class WireframeRecorder(
     }
 
     private fun markDirty() {
-        lastDirtyMs = clock()
+        lastDirtyMs = paceMs()
         dirty = true
         if (tickPlanned.compareAndSet(false, true)) captureThread.post(0) { tick() }
     }
@@ -340,7 +347,7 @@ internal class WireframeRecorder(
         // Cleared before the dirty flag is read: a draw from now on wakes the thread again.
         tickPlanned.set(false)
         if (!running || paused) return
-        val now = clock()
+        val now = paceMs()
         if (!force) {
             val wait = lastStartMs + pacer.intervalMs - now
             if (wait > 0) {
