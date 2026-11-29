@@ -200,7 +200,8 @@ internal class ReplayController(
         val session = sessionId()
         if (session == null && !hasException) return false
         var from = since
-        val cursor = sessionCursor
+        // A cursor after now is from before the wall clock was set back: nothing of this window went up yet.
+        val cursor = sessionCursor?.takeIf { it <= until }
         if (session != null && cursor != null && cursor > from) from = cursor
         var clipped = false
         if (hasException && from != since) {

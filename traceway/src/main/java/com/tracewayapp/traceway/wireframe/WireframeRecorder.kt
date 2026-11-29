@@ -142,6 +142,10 @@ internal class WireframeRecorder(
      */
     private var epoch = 0
 
+    /** The wall clock ([clock]) and the pacing clock ([paceMs]) when the ring was last used. */
+    private var lastWallMs = Long.MIN_VALUE
+    private var lastPaceMs = 0L
+
     @Volatile
     private var running = false
 
@@ -435,6 +439,30 @@ internal class WireframeRecorder(
         "traceway.replay.dropped_captures" to pacer.dropped,
     )
 
+    /**
+     * Under the lock, before frames or touches are added or read. The wall clock stamps them and clips read them
+     * in time order: once it is set back (a time sync, the user), what was stamped before lies in the future,
+     * hides every newer frame from the clips and would replay its touches again when the clock gets there. So
+     * when the wall clock reads less than at the last use of the ring, everything held moves back by as much as
+     * it fell (the pacing clock, which only goes forward, says how long it really was) and stays as old as it is.
+     */
+    private fun followClockLocked() {
+        val wall = clock()
+        val pace = paceMs()
+        val step = if (wall < lastWallMs) lastWallMs + maxOf(0L, pace - lastPaceMs) - wall else 0L
+        lastWallMs = wall
+        lastPaceMs = pace
+        if (step <= 0L) return
+        for (i in frames.indices) {
+            val f = frames[i]
+            frames[i] = WireframeFrame(f.screen, f.width, f.height, f.timestampMs - step, f.href).also { it.keptAtMs = f.keptAtMs - step }
+        }
+        for (i in pointers.indices) {
+            val p = pointers[i]
+            pointers[i] = WireframePointer(p.kind, p.x, p.y, p.timestampMs - step, p.touch)
+        }
+    }
+
     /** Adds a frame the source made; tests call it with frames of their own. */
     fun push(frame: WireframeFrame) = push(frame, synchronized(lock) { epoch })
 
@@ -444,6 +472,7 @@ internal class WireframeRecorder(
             // Captured across a clearBuffer: it may show what the frames dropped showed. Read before a reset that
             // ran since, or before the blank screen of a stop or of the background: it is not what comes after them.
             if (pendingResets > 0 || epoch != this.epoch) return
+            followClockLocked()
             val last = frames.lastOrNull()
             if (last != null && last.screen === frame.screen && last.sameSize(frame)) return
             frame.keptAtMs = maxOf(frame.timestampMs, clock())
@@ -455,6 +484,7 @@ internal class WireframeRecorder(
     /** Nothing is on screen from now on: the app went to the background or the recorder stopped. */
     private fun pushBlank() {
         synchronized(lock) {
+            followClockLocked()
             val last = frames.lastOrNull() ?: return
             if (last.screen == null) return
             frames.add(WireframeFrame(null, last.width, last.height, clock(), last.href))
@@ -476,7 +506,8 @@ internal class WireframeRecorder(
     override fun pointerMove(pointerId: Int, xDp: Float, yDp: Float, touch: Boolean) {
         val now = clock()
         val last = lastMoveMs[pointerId]
-        if (last != null && now - last < MOVE_INTERVAL_MS) return
+        // A clock set back since the last move thins nothing.
+        if (last != null && now >= last && now - last < MOVE_INTERVAL_MS) return
         lastMoveMs[pointerId] = now
         addPointer(WireframePointer(WireframePointer.Kind.MOVE, xDp, yDp, now, touch))
     }
@@ -498,6 +529,7 @@ internal class WireframeRecorder(
     private fun addPointer(pointer: WireframePointer) {
         if (!running || paused) return
         synchronized(lock) {
+            followClockLocked()
             pointers.add(pointer)
             if (pointers.size > MAX_POINTERS) pointers.subList(0, pointers.size - MAX_POINTERS).clear()
         }
@@ -508,6 +540,7 @@ internal class WireframeRecorder(
     override fun hasFrames(sinceMs: Long?, untilMs: Long?): Boolean {
         if (sinceMs != null && untilMs != null && sinceMs >= untilMs) return false
         synchronized(lock) {
+            followClockLocked()
             if (sinceMs != null) {
                 val at = frameAt(frames, sinceMs)
                 if (at >= 0 && frames[at].screen != null) return true
@@ -523,6 +556,7 @@ internal class WireframeRecorder(
     override fun hasChanges(sinceMs: Long, untilMs: Long): Boolean {
         if (sinceMs >= untilMs) return false
         synchronized(lock) {
+            followClockLocked()
             // A frame is stamped when it is read and kept a moment later: one read before the window and kept
             // inside it was not there for the window before, so it is this window's change.
             return frames.any {
@@ -535,6 +569,7 @@ internal class WireframeRecorder(
         val frames: List<WireframeFrame>
         val pointers: List<WireframePointer>
         synchronized(lock) {
+            followClockLocked()
             frames = ArrayList(this.frames)
             pointers = ArrayList(this.pointers)
         }

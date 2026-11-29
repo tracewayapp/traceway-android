@@ -492,6 +492,25 @@ class ReplayControllerTest {
     }
 
     @Test
+    fun theWallClockSetBackDoesNotHoldBackASessionsNextClip() {
+        val scheduler = ManualScheduler()
+        val source = FakeReplaySource()
+        val c = controller(scheduler)
+        c.attach(source)
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        assertTrue(c.flush(30_000, null))
+        // Ten minutes back (a time sync, the user); a capture's lookback a little later.
+        scheduler.nowMs -= 600_000
+        scheduler.advance(5000)
+        assertTrue("the session's clip is not held back until the clock catches up", c.flush(30_000, null))
+        assertTrue(c.drainBlocking(1000))
+        val last = source.captures.last()
+        assertEquals("s1_1", last.clipId)
+        assertEquals(scheduler.now(), last.until)
+        assertEquals(scheduler.now() - 30_000, last.since)
+    }
+
+    @Test
     fun theSegmentCutWhenStreamingEndsWithStricterMaskingIsNotUploaded() {
         val scheduler = ManualScheduler()
         val frames = FakeSource().apply {
