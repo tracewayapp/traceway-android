@@ -39,13 +39,15 @@ internal class WireframeGlyphs(
         var lastShownMs = Long.MIN_VALUE / 2
     }
 
-    private class Key(val state: Any, val w: Int, val h: Int) {
-        override fun equals(other: Any?): Boolean = other is Key && other.state === state && other.w == w && other.h == h
-        override fun hashCode(): Int = (System.identityHashCode(state) * 31 + w) * 31 + h
-    }
-
     private val byDrawable = WeakHashMap<Drawable, Glyph>()
-    private val byKey = HashMap<Key, Glyph>()
+
+    /**
+     * Glyphs by the drawable's constant state (the drawable itself when it has none), one per size. Held weakly:
+     * a tint, an alpha or a color filter gives every icon instance a state of its own (`mutate()`), so a strong
+     * map would grow with every icon ever shown and keep each one's state (a vector's path tree) alive. An entry
+     * goes when its icon does. A glyph never refers to what it was drawn from.
+     */
+    private val byState = WeakHashMap<Any, ArrayList<Glyph>>()
 
     /**
      * Glyphs by what they draw: a picture is a mask, so the same icon tinted
@@ -77,8 +79,9 @@ internal class WireframeGlyphs(
     fun lookup(d: Drawable, wPx: Int, hPx: Int, density: Float): Glyph? {
         if (wPx <= 0 || hPx <= 0) return null
         byDrawable[d]?.let { if (it.wPx == wPx && it.hPx == hPx) return it }
-        val key = Key(d.constantState ?: d, wPx, hPx)
-        var g = byKey[key]
+        val state: Any = d.constantState ?: d
+        val sizes = byState[state]
+        var g = sizes?.firstOrNull { it.wPx == wPx && it.hPx == hPx }
         if (g == null) {
             if (all.size >= maxGlyphs) return null
             val bitmap = draw(d, wPx, hPx, density)
@@ -93,7 +96,7 @@ internal class WireframeGlyphs(
                 // Only a bitmap whose colors were removed is encoded.
                 if (bitmap != null && shape != null) encode(g, bitmap) else bitmap?.recycle()
             }
-            byKey[key] = g
+            if (sizes != null) sizes.add(g) else byState[state] = arrayListOf(g)
         }
         byDrawable[d] = g
         return g
