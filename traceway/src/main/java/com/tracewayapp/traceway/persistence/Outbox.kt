@@ -12,6 +12,7 @@ import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.logs.data.LogRecordData
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * OTLP batches that could not be delivered, kept on disk as protobuf and
@@ -92,6 +93,14 @@ internal class Outbox(
 
     private val drainer = SingleFlight(scheduler) { drainNow() }
 
+    private val refusals = AtomicInteger()
+
+    /**
+     * How many batches [add] did not keep, for any reason (the disk is full, the directory is gone, the batch is
+     * over [MAX_BATCH_BYTES]): a process about to die sends what it could not write.
+     */
+    val refused: Int get() = refusals.get()
+
     /** Whether batches can be kept: there is a directory and it was claimed. */
     val usable: Boolean get() = claimed && !disposed
 
@@ -136,6 +145,12 @@ internal class Outbox(
      * and schedules a drain. False when it could not be kept.
      */
     fun add(kind: String, body: ByteArray): Boolean {
+        val kept = write(kind, body)
+        if (!kept) refusals.incrementAndGet()
+        return kept
+    }
+
+    private fun write(kind: String, body: ByteArray): Boolean {
         val dir = directory
         if (!claimed || disposed || dir == null || body.isEmpty() || body.size > MAX_BATCH_BYTES ||
             !destinations.containsKey(kind)

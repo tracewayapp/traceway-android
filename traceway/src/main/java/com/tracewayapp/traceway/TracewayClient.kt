@@ -1845,6 +1845,9 @@ class TracewayClient private constructor(
         outbox?.usable == true && (tracewayOutbox == null || tracewayOutbox?.usable == true)
     }
 
+    /** How many batches the outboxes could not keep so far. */
+    private fun outboxRefusals(): Int = guarded("outbox", 0) { (outbox?.refused ?: 0) + (tracewayOutbox?.refused ?: 0) }
+
     private fun setPersistOnly(on: Boolean) {
         guarded("persistOnly") {
             (logExporter as? PersistingExporter)?.persistOnly = on
@@ -1859,8 +1862,9 @@ class TracewayClient private constructor(
      * with its breadcrumbs and replay clip to disk (nothing in flight would
      * survive), then try to send it all for a moment. What does not make it
      * is sent at the next start. Without a place on disk
-     * ([TracewayOptions.persistToDisk] off, or no usable directory) it is
-     * sent right away instead, on any thread, within the same budget.
+     * ([TracewayOptions.persistToDisk] off, or no usable directory), or when
+     * the disk does not take it (it is full), it is sent right away
+     * instead, on any thread, within the same budget.
      */
     private fun captureCrash(thread: Thread, error: Throwable) {
         if (isShutdown) return
@@ -1882,6 +1886,7 @@ class TracewayClient private constructor(
             // Nothing in flight would survive the process: from here on every export is written to the outbox, when
             // there is one that can keep it. Otherwise what is exported goes out live, and is waited for below.
             val toDisk = keepsOnDisk()
+            val refused = outboxRefusals()
             if (toDisk) setPersistOnly(true)
             synchronized(lock) {
                 if (options.captureMetrics) metrics.crash()
@@ -1905,13 +1910,15 @@ class TracewayClient private constructor(
             if (control.settings.persist) persisted?.saveNow(session, entries)
             if (options.captureMetrics) metrics.flush(final = true)
             store.flush()
-            if (!toDisk) {
-                // Nothing can wait for the next start: what the processors handed over is on its way now.
+            if (!toDisk || outboxRefusals() != refused) {
+                // Nothing can wait for the next start, or the disk did not take all of it (it is full, the directory
+                // is gone): what the processors handed over is on its way now, and is waited for on any thread.
                 logSink?.forceFlush()?.join(left(), TimeUnit.MILLISECONDS)
                 spanSink?.forceFlush()?.join(left(), TimeUnit.MILLISECONDS)
                 val pending = listOfNotNull(logExporter?.flush(), spanExporter?.flush(), recordings.flush())
                 CompletableResultCode.ofAll(pending).join(left(), TimeUnit.MILLISECONDS)
-            } else if (!isMainThread()) {
+            }
+            if (toDisk && !isMainThread()) {
                 // Everything is on disk now. Off the main thread, try to send it before the process ends; on it, the
                 // next start sends it rather than the screen staying frozen.
                 val pending = listOfNotNull(outbox?.drain(), tracewayOutbox?.drain(), recordings.flush())

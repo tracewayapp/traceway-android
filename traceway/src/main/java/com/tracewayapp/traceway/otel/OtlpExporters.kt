@@ -169,7 +169,19 @@ internal class OtlpSender(
     /** [encode] runs on the calling thread when persisting, on the I/O pool otherwise. */
     fun send(encode: () -> ByteArray): CompletableResultCode {
         if (shutdown) return CompletableResultCode.ofFailure()
-        if (diskOnly) return if (persist(encode)) CompletableResultCode.ofSuccess() else CompletableResultCode.ofFailure()
+        if (diskOnly) {
+            val body = try {
+                encode()
+            } catch (_: Throwable) {
+                return CompletableResultCode.ofFailure()
+            }
+            if (queue(body)) return CompletableResultCode.ofSuccess()
+            // The disk did not take it (it is full, the directory is gone, the batch is over the outbox's limit):
+            // sending it now is all that is left. Tried once; a process about to die waits for it through flush().
+            val result = track()
+            attempt(body, gzip(body), 0, result)
+            return result
+        }
         val result = track()
         scheduler.io {
             val body = try {

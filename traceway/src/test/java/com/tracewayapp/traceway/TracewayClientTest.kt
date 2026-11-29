@@ -1071,6 +1071,55 @@ class TracewayClientTest {
     }
 
     @Test
+    fun aCrashTheDiskCannotKeepIsSentInstead() {
+        val dir = tmp.newFolder("state")
+        val client = start(stateDir = dir, inMemory = false)
+        client.log("right before the crash")
+        client.flush(2000)
+        http.clear()
+        // The outbox was usable when the app started; then the disk fails (it is full, or the directory is gone).
+        val outbox = dir.walkTopDown().first { it.isDirectory && it.name == "outbox" }
+        assertTrue(outbox.deleteRecursively())
+        outbox.writeText("not a directory")
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        // The process would end here: what is neither on disk nor sent by now is lost.
+        val sent = http.to(LOGS_URL).flatMap { Otlp.logs(it.plain) }
+        val crash = sent.singleOrNull { it.eventName == "exception" }
+        assertNotNull("the crash left before the process ended: ${sent.map { it.eventName }}", crash)
+        assertEquals("fatal", crash!!.attributes["exception.message"])
+        assertTrue("with its breadcrumbs", sent.any { it.body == "right before the crash" })
+    }
+
+    @Test
+    fun aCrashTheDiskCannotKeepIsWaitedForUntilItIsSent() {
+        // Real threads: the send is on the I/O pool, and the crashing thread is the one that has to wait for it.
+        val dir = tmp.newFolder("state")
+        val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val slow = FakeHttp { request ->
+            if (request.url == LOGS_URL) {
+                java.util.concurrent.locks.LockSupport.parkNanos(50_000_000L)
+                answered.set(true)
+            }
+            serve(request)
+        }
+        val client = TracewayClient.initializeForTest(
+            CONNECTION,
+            TracewayOptions(remoteConfig = false),
+            TracewayTestOverrides(http = slow, scheduler = ExecutorScheduler(), stateDirectory = dir),
+        )
+        assertTrue(client.awaitReady())
+        client.flush(5000)
+        val outbox = dir.walkTopDown().first { it.isDirectory && it.name == "outbox" }
+        assertTrue(outbox.deleteRecursively())
+        outbox.writeText("not a directory")
+        answered.set(false)
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        assertTrue("the crash handler returned before the server had the crash", answered.get())
+        val sent = slow.to(LOGS_URL).flatMap { Otlp.logs(it.plain) }
+        assertEquals(1, sent.count { it.eventName == "exception" })
+    }
+
+    @Test
     fun aCrashIsNotCollapsedIntoTheReportJustBeforeIt() {
         val client = start()
         val error = IllegalStateException("report and rethrow")
