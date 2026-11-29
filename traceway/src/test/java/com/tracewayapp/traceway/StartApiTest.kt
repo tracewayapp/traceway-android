@@ -93,6 +93,7 @@ class StartApiTest {
         readAsset: ((String) -> java.io.InputStream?)? = null,
         startThread: ((Runnable) -> Unit)? = null,
         appStateDirectory: Boolean = false,
+        sdkInt: Int? = null,
     ) = TracewayTestOverrides(
         logExporter = if (inMemory) logs else null,
         http = transport,
@@ -102,6 +103,7 @@ class StartApiTest {
         startThread = startThread,
         appStateDirectory = appStateDirectory,
         random = { 0.5 },
+        sdkInt = sdkInt,
     )
 
     private fun LogRecordData.attr(key: String): Any? {
@@ -538,6 +540,48 @@ class StartApiTest {
         start!!.run()
         client.flush(2000)
         assertTrue("the start thread keeps the state where it always was", File(noBackup, "traceway_v2").isDirectory)
+    }
+
+    @Test
+    fun openTelemetrysContextIsLoadedByTheStartThreadNotTheCallers() {
+        // Loading it looks services up with ServiceLoader, which on Android opens the APK: a disk read on the
+        // thread that calls Traceway.init, the main thread, where a StrictMode penaltyDeath policy ends the app.
+        val check = TracewayClient.platformCheck
+        val loaded = TracewayClient.contextLoaded
+        val threads = java.util.Collections.synchronizedList(ArrayList<String>())
+        TracewayClient.platformCheck = { threads.add(Thread.currentThread().name) }
+        TracewayClient.contextLoaded = false
+        val options = TracewayOptions(token = "tok", baseUrl = "https://traceway.test", remoteConfig = false)
+        try {
+            var start: Runnable? = null
+            val client = TracewayClient.initialize(app, options, overrides(startThread = { start = it }))
+            // Records made on the caller's thread before the SDK is ready wait for it, and ask for no context.
+            client.captureMessage("before the start thread")
+            client.log("before the start thread")
+            assertEquals("nothing loaded it on the caller's thread", emptyList<String>(), threads.toList())
+            assertFalse(TracewayClient.contextLoaded)
+            Thread(start, "TracewayStart").apply { this.start() }.join(10_000)
+            assertEquals("the start thread did, once", listOf("TracewayStart"), threads.toList())
+            assertTrue(TracewayClient.contextLoaded)
+            assertTrue(client.awaitReady())
+            client.flush(2000)
+            assertTrue("the early records were kept", logs.all.any { it.bodyValue?.asString() == "before the start thread" })
+            client.shutdown(2000)
+
+            // API 21-23, where java.util.function may be missing: checked on the caller's thread, before anything is installed.
+            threads.clear()
+            TracewayClient.contextLoaded = false
+            val caller = Thread.currentThread().name
+            var held: Runnable? = null
+            val old = TracewayClient.initialize(app, options, overrides(startThread = { held = it }, sdkInt = 23))
+            assertEquals("before the start thread ran", listOf(caller), threads.toList())
+            assertTrue(TracewayClient.contextLoaded)
+            held!!.run()
+            old.shutdown(2000)
+        } finally {
+            TracewayClient.platformCheck = check
+            TracewayClient.contextLoaded = loaded || TracewayClient.contextLoaded
+        }
     }
 
     // ---- what a new user is told -----------------------------------------------------------------

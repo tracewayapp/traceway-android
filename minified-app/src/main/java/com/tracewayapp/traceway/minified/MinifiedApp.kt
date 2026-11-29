@@ -29,8 +29,12 @@ class MinifiedApp : Application() {
                 exportDelayMs = 200,
             ),
         )
-        // Only Traceway.init is held to the thread policy: what Android reads on the main thread while it starts
-        // the activity is not the SDK's. The listener stays, since a violation is reported after the call it timed.
+        // What an app does right after it: recorded on this thread before the SDK's start thread has run.
+        Traceway.setAttribute("check", "minified")
+        Traceway.log("minified check: logged right after init")
+        // Only the SDK's calls here are held to the thread policy: what Android reads on the main thread while it
+        // starts the activity is not the SDK's. The listener stays, since a violation is reported after the call
+        // it timed.
         if (Build.VERSION.SDK_INT >= 28) stopWatchingThisThread()
     }
 
@@ -42,7 +46,7 @@ class MinifiedApp : Application() {
     private fun watchStrictMode() {
         StrictMode.setThreadPolicy(
             StrictMode.ThreadPolicy.Builder().detectAll()
-                .penaltyListener(DIRECT) { v -> Log.e(TAG, "StrictMode violation in Traceway.init: ${v.javaClass.name}", v) }
+                .penaltyListener(DIRECT) { v -> Log.e(TAG, "StrictMode violation on the thread of Traceway.init: ${v.javaClass.name}", v) }
                 .build(),
         )
         StrictMode.setVmPolicy(
@@ -56,7 +60,7 @@ class MinifiedApp : Application() {
     private fun stopWatchingThisThread() {
         StrictMode.setThreadPolicy(
             StrictMode.ThreadPolicy.Builder().permitAll()
-                .penaltyListener(DIRECT) { v -> Log.e(TAG, "StrictMode violation in Traceway.init: ${v.javaClass.name}", v) }
+                .penaltyListener(DIRECT) { v -> Log.e(TAG, "StrictMode violation on the thread of Traceway.init: ${v.javaClass.name}", v) }
                 .build(),
         )
     }

@@ -639,13 +639,17 @@ class CrashSafetyTest {
     @Test
     fun withoutJavaUtilFunctionInitDoesNothingInsteadOfCrashing() {
         val check = TracewayClient.platformCheck
+        val sdk = android.os.Build.VERSION.SDK_INT
         TracewayClient.platformCheck = { throw NoClassDefFoundError("java/util/function/Function") }
+        // API 21-23 is where java.util.function can be missing (an app without core library desugaring).
+        org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.VERSION::class.java, "SDK_INT", 23)
         try {
             assertNull(Traceway.init(app, CONNECTION))
             assertNull(TracewayClient.instance)
             Traceway.captureException(RuntimeException("x"))
             Traceway.log("l")
         } finally {
+            org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Build.VERSION::class.java, "SDK_INT", sdk)
             TracewayClient.platformCheck = check
         }
     }

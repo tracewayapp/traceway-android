@@ -241,7 +241,7 @@ internal class TracewayTestOverrides(
     val startThread: ((Runnable) -> Unit)? = null,
     /** The exits of earlier runs, instead of Android's `ApplicationExitInfo`. */
     val exitSource: ExitSource? = null,
-    /** The API level the exit records are read for (tombstones from 31). */
+    /** The API level the exit records are read for (tombstones from 31), and the one the SDK starts for (below 24 the context is checked on the caller's thread). */
     val sdkInt: Int? = null,
     /** This process's id, instead of `Process.myPid()`. */
     val pid: Int? = null,
@@ -2247,7 +2247,7 @@ class TracewayClient private constructor(
      * be read: on API 21-23 without core library desugaring OpenTelemetry's
      * context storage fails to load (NoClassDefFoundError).
      */
-    private fun currentContext(): Context? = guarded("context", null) { Context.current() }
+    private fun currentContext(): Context? = contextOrNull()
 
     private fun emitSessionEnd(session: SessionInfo, endedAtMs: Long) {
         if (!reportedSessions.remove(session.id)) return
@@ -3076,14 +3076,36 @@ class TracewayClient private constructor(
             get() = current
 
         /**
-         * What the SDK needs of the platform and cannot do without, checked
-         * before anything is installed: OpenTelemetry's context, which on API
-         * 21-23 needs core library desugaring (`java.util.function`). Throws a
-         * [LinkageError] when it is missing.
+         * What the SDK needs of the platform and cannot do without:
+         * OpenTelemetry's context, which on API 21-23 needs core library
+         * desugaring (`java.util.function`). Throws a [LinkageError] when it
+         * is missing. Run by [loadContext]: before anything is installed
+         * below API 24, on the start thread from API 24.
          */
         @VisibleForTesting
         @Volatile
         internal var platformCheck: () -> Unit = { Context.current() }
+
+        /**
+         * Whether OpenTelemetry's context storage is loaded in this process. Its first use looks its providers up
+         * with `ServiceLoader`, which on Android opens the APK: a disk read, which the thread that calls
+         * [Traceway.init] (the main thread, in `Application.onCreate`) must not make. An app with a StrictMode
+         * `detectDiskReads().penaltyDeath()` policy is killed there. So from API 24 the SDK's start thread loads it,
+         * and until then nothing asks for the calling thread's context ([contextOrNull]): none can be current yet
+         * that the SDK made.
+         */
+        @Volatile
+        internal var contextLoaded = false
+
+        /** Loads OpenTelemetry's context storage on the calling thread; a [LinkageError] where it cannot be. */
+        private fun loadContext() {
+            platformCheck()
+            contextLoaded = true
+        }
+
+        /** The OpenTelemetry context of the calling thread; null before the storage is loaded, or when it cannot be read. */
+        internal fun contextOrNull(): Context? =
+            if (!contextLoaded) null else guarded("context", null) { Context.current() }
 
         /**
          * Starts the SDK, or returns the running client; one that is shutting
@@ -3107,15 +3129,23 @@ class TracewayClient private constructor(
                     // one's hooks go now, so that a tap or a crash meanwhile is recorded once, by the new client.
                     if (!stopping.isShutdown) stopping.uninstallHooks()
                 }
-                try {
-                    platformCheck()
-                } catch (e: LinkageError) {
-                    throw IllegalStateException("this device lacks java.util.function; enable core library desugaring ($e)")
+                // Below API 24 the platform has no java.util.function: whether the app brings it (desugaring) is
+                // only known by loading the context, here, before anything is installed. From API 24 it cannot be
+                // missing, and the start thread loads it: this thread must not read the disk.
+                if ((overrides?.sdkInt ?: android.os.Build.VERSION.SDK_INT) < 24) {
+                    try {
+                        loadContext()
+                    } catch (e: LinkageError) {
+                        throw IllegalStateException("this device lacks java.util.function; enable core library desugaring ($e)")
+                    }
                 }
                 val client = TracewayClient(application, options, overrides, legacyReportUrl)
                 try {
                     client.instrument(application)
-                    val work = Runnable { client.start() }
+                    val work = Runnable {
+                        guarded("context") { loadContext() }
+                        client.start()
+                    }
                     val launch = overrides?.startThread
                     if (launch != null) launch(work) else Thread(work, "TracewayStart").apply { isDaemon = true }.start()
                 } catch (e: Throwable) {
@@ -3147,6 +3177,7 @@ class TracewayClient private constructor(
                 current = client
                 everStarted = true
             }
+            guarded("context") { loadContext() }
             client.start()
             return client
         }
