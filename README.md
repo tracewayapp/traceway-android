@@ -511,7 +511,7 @@ Text(address, Modifier.tracewayMask())
 Box(Modifier.tracewayMask(TracewayMaskMode.blank())) { ... }
 ```
 
-`Modifier.testTag("traceway-mask")` and `"traceway-blank"` work too. A masked view's text and label are also left out of tap records. Text typed into fields is replaced with `*` unless remote settings set `replay.maskAllInputs: false`; password fields always are, as dots.
+`Modifier.testTag("traceway-mask")` and `"traceway-blank"` work too. A Compose mask also covers the views embedded under it (`AndroidView`, `AndroidViewBinding`). A masked view's text and label are also left out of tap records. Text typed into fields is replaced with `*` unless remote settings set `replay.maskAllInputs: false`; password fields always are, as dots.
 
 When the settings become stricter during a session (`replay.maskAllInputs` back to `true`, or `replay.images` from `always` to `wifi` or `off`, or from `wifi` to `off`), what was recorded under the looser setting does not go up any more: the frames held on the device are dropped, and so are the clips being assembled and the clips not uploaded yet, the ones a crash spooled to disk included. The screen is captured again at once, as the new setting shows it. A setting that becomes looser drops nothing. The browser, Flutter and iOS SDKs do the same.
 

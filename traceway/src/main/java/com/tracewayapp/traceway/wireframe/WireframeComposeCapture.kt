@@ -3,6 +3,7 @@ package com.tracewayapp.traceway.wireframe
 import android.content.res.Configuration
 import android.util.SparseArray
 import android.view.View
+import android.view.ViewGroup
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ViewRootForTest
@@ -47,6 +48,78 @@ internal object ComposeSupport {
 }
 
 /**
+ * What the masks of one Compose view cover, in its pixels: every masked
+ * composable, and what lies under it outside its box. The views a
+ * composition embeds (`AndroidView`) are not in its semantics, so the view
+ * walk asks here whether one lies under a mask.
+ */
+internal class ComposeMasks {
+    private var rects = FloatArray(4 * 8)
+    private var blanks = BooleanArray(8)
+    private var count = 0
+
+    /** More masked boxes than are kept, or a composition that could not be read: every embedded view is masked. */
+    private var all = false
+
+    val isEmpty: Boolean get() = count == 0 && !all
+
+    fun clear() {
+        count = 0
+        all = false
+    }
+
+    /** The composition could not be read, its masks neither: what it embeds is masked. */
+    fun maskAll() {
+        all = true
+    }
+
+    fun add(l: Float, t: Float, r: Float, b: Float, blank: Boolean) {
+        if (all) return
+        // Inside a box already kept that hides at least as much: nothing new.
+        for (i in 0 until count) {
+            val at = i * 4
+            if ((blanks[i] || !blank) && l >= rects[at] && t >= rects[at + 1] && r <= rects[at + 2] && b <= rects[at + 3]) return
+        }
+        if (count == MAX) {
+            all = true
+            return
+        }
+        if (count == blanks.size) {
+            rects = rects.copyOf(rects.size * 2)
+            blanks = blanks.copyOf(blanks.size * 2)
+        }
+        val at = count * 4
+        rects[at] = l
+        rects[at + 1] = t
+        rects[at + 2] = r
+        rects[at + 3] = b
+        blanks[count++] = blank
+    }
+
+    /** What masks the box: [NONE], [BLUR], or [BLANK] when a blank mask's box is drawn there in its place. */
+    fun over(l: Float, t: Float, r: Float, b: Float): Int {
+        var found = if (all) BLUR else NONE
+        for (i in 0 until count) {
+            val at = i * 4
+            // Boxes that only touch do not overlap: a view next to a masked composable is not under it.
+            if (minOf(r, rects[at + 2]) - maxOf(l, rects[at]) <= TOUCH_PX || minOf(b, rects[at + 3]) - maxOf(t, rects[at + 1]) <= TOUCH_PX) continue
+            if (blanks[i]) return BLANK
+            found = BLUR
+        }
+        return found
+    }
+
+    companion object {
+        const val NONE = 0
+        const val BLUR = 1
+        const val BLANK = 2
+
+        private const val MAX = 64
+        private const val TOUCH_PX = 0.5f
+    }
+}
+
+/**
  * Jetpack Compose content as wireframe nodes, read from the semantics tree
  * of each Compose view (the one UI tests read, no accessibility service
  * needed). Every node that shows something gets an element at its bounds:
@@ -66,6 +139,7 @@ internal object ComposeSupport {
 internal class WireframeComposeCapture(private val c: WireframeCapture) {
     private class State {
         val recs = SparseArray<Rec>()
+        val masks = ComposeMasks()
         var generation = 0
     }
 
@@ -73,6 +147,12 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
 
     /** The Compose view being captured, for its theme. */
     private var view: View? = null
+
+    /** What the masks of the composition being walked cover, when it embeds views. */
+    private var masks: ComposeMasks? = null
+
+    /** How many nodes [note] looked at in this capture. */
+    private var noted = 0
     private val layouts = ArrayList<TextLayoutResult>(1)
 
     /** The color of the last text walked, for the button around it. */
@@ -86,35 +166,60 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
 
     fun reset() = states.clear()
 
-    /** Adds the nodes of [view]'s composition to [out], placed from the view's top-left. */
-    fun capture(view: View, viewRec: Rec, out: ArrayList<VNode>, mask: Int) {
-        val root = view as? ViewRootForTest ?: return
+    /**
+     * Adds the nodes of [view]'s composition to [out], placed from the view's
+     * top-left. Returns what its masks cover, for the views it embeds (valid
+     * until its next capture), or null when it masks nothing.
+     */
+    fun capture(view: View, viewRec: Rec, out: ArrayList<VNode>, mask: Int): ComposeMasks? {
+        val root = view as? ViewRootForTest ?: return null
+        var state = states[view]
+        if (state == null) {
+            state = State()
+            states[view] = state
+        }
+        val masks = state.masks
+        masks.clear()
+        // Only a composition that embeds views has its masks kept for them.
+        val embeds = embedsViews(view)
         if (!broken) {
-            var state = states[view]
-            if (state == null) {
-                state = State()
-                states[view] = state
-            }
             state.generation++
             val at = out.size
             try {
                 fontScale = root.density.fontScale
                 this.view = view
-                walk(root.semanticsOwner.unmergedRootSemanticsNode, state, out, 0f, 0f, mask, 0)
+                this.masks = if (embeds) masks else null
+                noted = 0
+                walk(root.semanticsOwner.unmergedRootSemanticsNode, state, out, 0f, 0f, mask, 0, masked = false)
                 if (state.generation % 64 == 0) prune(state)
-                return
+                return if (masks.isEmpty) null else masks
             } catch (t: Throwable) {
                 while (out.size > at) out.removeAt(out.size - 1)
                 if (t is LinkageError) broken = true
             } finally {
                 // Not kept between captures: it would keep its activity alive.
                 this.view = null
+                this.masks = null
             }
         }
         val sb = c.sb
         sb.setLength(0)
         sb.append("left:0;top:0;width:100%;height:100%;")
         out.add(c.element(viewRec, 8, "cp", WireframeCapture.EMPTY))
+        if (!embeds) return null
+        // Its masks could not be read either: the views it embeds are recorded as masked.
+        masks.clear()
+        masks.maskAll()
+        return masks
+    }
+
+    /** Whether [view] holds views of the app (`AndroidView`): they are in the one group it keeps for them. */
+    private fun embedsViews(view: View): Boolean {
+        val group = view as? ViewGroup ?: return false
+        for (i in 0 until group.childCount) {
+            if (((group.getChildAt(i) as? ViewGroup)?.childCount ?: 0) > 0) return true
+        }
+        return false
     }
 
     private fun rec(state: State, id: Int): Rec {
@@ -137,12 +242,23 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
     /**
      * Adds the nodes of [n] and its subtree to [out]; returns how light the
      * lightest text in it is (0 black to 1 white), or -1 without text.
+     * [masked] under a Compose mask, whose boxes are kept in [masks].
      */
-    private fun walk(n: SemanticsNode, state: State, out: ArrayList<VNode>, ox: Float, oy: Float, mask: Int, depth: Int): Float {
+    private fun walk(
+        n: SemanticsNode, state: State, out: ArrayList<VNode>, ox: Float, oy: Float, mask: Int, depth: Int, masked: Boolean,
+    ): Float {
         // Counted with the views: one read walks at most WireframeCapture.MAX_VIEWS views and nodes in all.
-        if (depth > MAX_DEPTH || !c.countNode()) return -1f
+        if (depth > MAX_DEPTH || !c.countNode()) {
+            // What is left out may be masked.
+            masks?.maskAll()
+            return -1f
+        }
         val bounds = n.boundsInRoot
-        if (bounds.width <= 0f || bounds.height <= 0f) return -1f
+        if (bounds.width <= 0f || bounds.height <= 0f) {
+            // Scrolled or clipped away: nothing to record, but a view embedded there is still where the view walk finds it.
+            if (masks != null) note(n, depth, if (masked) ComposeMasks.BLUR else ComposeMasks.NONE)
+            return -1f
+        }
         val config = n.config
         val pos = n.positionInRoot
         val size = n.size
@@ -157,19 +273,18 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
         val rec = rec(state, n.id)
 
         var m = mask
-        val own = config.getOrNull(TracewayMaskKey) ?: when (config.getOrNull(SemanticsProperties.TestTag)) {
-            TracewayMasks.TAG_BLUR -> TracewayMaskMode.Blur
-            TracewayMasks.TAG_BLANK -> TracewayMaskMode.blank()
-            else -> null
-        }
+        val own = ownMask(config)
         if (own is TracewayMaskMode.Blank) {
             sb.setLength(0)
             box(sb, rl, rt, wd, hd)
             sb.append("background:").appendColor(own.color).append(';')
             out.add(c.element(rec, 0, "mk", WireframeCapture.EMPTY))
+            // Nothing under it is recorded: what it places outside its box is only noted, for the views embedded there.
+            if (masks != null) note(n, depth, ComposeMasks.NONE)
             return -1f
         }
         if (own != null) m = WireframeCapture.MASK_BLUR
+        val underMask = masked || own != null
 
         val editable = config.getOrNull(SemanticsProperties.EditableText)
         val range = config.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
@@ -178,6 +293,8 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
         val selected = config.getOrNull(SemanticsProperties.Selected)
         val text = config.getOrNull(SemanticsProperties.Text)
         val children = n.children
+        // A masked composable's box, and under it every node without children: an embedded view has one, where it is.
+        if (own != null || (masked && children.isEmpty())) masks?.add(x, y, x + size.width, y + size.height, blank = false)
         val kind = when {
             config.contains(SemanticsProperties.PaneTitle) -> PANE
             editable != null -> FIELD
@@ -199,7 +316,7 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
         if (kind == NONE) {
             // Nothing of its own to show: its children go into the parent's element.
             var light = -1f
-            for (child in children) light = max(light, walk(child, state, out, ox, oy, m, depth + 1))
+            for (child in children) light = max(light, walk(child, state, out, ox, oy, m, depth + 1, underMask))
             return light
         }
         val disabled = config.contains(SemanticsProperties.Disabled)
@@ -216,7 +333,7 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
             }
             var light = -1f
             textColor = 0
-            for (child in children) light = max(light, walk(child, state, kids, x, y, m, depth + 1))
+            for (child in children) light = max(light, walk(child, state, kids, x, y, m, depth + 1, underMask))
             val childTextColor = textColor
             sb.setLength(0)
             box(sb, rl, rt, wd, hd)
@@ -310,6 +427,42 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
         } finally {
             c.lists.release()
         }
+    }
+
+    /** The mask [config] sets on its composable: `Modifier.tracewayMask`, or one of the mask test tags. */
+    private fun ownMask(config: SemanticsConfiguration): TracewayMaskMode? =
+        config.getOrNull(TracewayMaskKey) ?: when (config.getOrNull(SemanticsProperties.TestTag)) {
+            TracewayMasks.TAG_BLUR -> TracewayMaskMode.Blur
+            TracewayMasks.TAG_BLANK -> TracewayMaskMode.blank()
+            else -> null
+        }
+
+    /**
+     * Keeps the boxes of what is masked in [n]'s subtree without recording
+     * any of it: under a blank mask, or off the screen. [inherited] is the
+     * mask above [n] ([ComposeMasks.NONE], [ComposeMasks.BLUR] or
+     * [ComposeMasks.BLANK]).
+     */
+    private fun note(n: SemanticsNode, depth: Int, inherited: Int) {
+        val masks = masks ?: return
+        if (depth > MAX_DEPTH || ++noted > MAX_NOTED) {
+            masks.maskAll()
+            return
+        }
+        val own = if (inherited == ComposeMasks.BLANK) null else ownMask(n.config)
+        val kind = when {
+            own is TracewayMaskMode.Blank -> ComposeMasks.BLANK
+            own != null -> ComposeMasks.BLUR
+            else -> inherited
+        }
+        val children = n.children
+        // A masked composable's own box, and under a mask every node without children: an embedded view has one.
+        if (kind != ComposeMasks.NONE && (own != null || children.isEmpty())) {
+            val pos = n.positionInRoot
+            val size = n.size
+            masks.add(pos.x, pos.y, pos.x + size.width, pos.y + size.height, blank = kind == ComposeMasks.BLANK)
+        }
+        for (child in children) note(child, depth + 1, kind)
     }
 
     /**
@@ -592,6 +745,9 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
 
     private companion object {
         const val MAX_DEPTH = 200
+
+        /** The most nodes one capture looks at only for their masks; with more, every embedded view is masked. */
+        const val MAX_NOTED = 2000
 
         /** The room (dp) an `OutlinedTextField` with a label keeps above its outline (`OutlinedTextFieldTopPadding`). */
         const val OUTLINED_LABEL_ROOM_DP = 8f

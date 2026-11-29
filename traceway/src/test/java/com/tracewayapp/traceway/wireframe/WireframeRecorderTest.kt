@@ -532,4 +532,5 @@ class WireframeRecorderTest {
         recorder.push(frame(rows.screen(3)))
         assertEquals("frames after the reset are kept", 1, recorder.bufferedFrameCount)
     }
+
 }

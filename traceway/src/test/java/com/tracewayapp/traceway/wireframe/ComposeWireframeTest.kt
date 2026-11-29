@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.testTag
@@ -53,6 +55,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.tracewayapp.traceway.TracewayMaskMode
@@ -240,6 +243,62 @@ class ComposeWireframeTest {
         assertEquals(listOf("****** ****", "******", "visible"), text)
         assertTrue(styles(screen).any { it.contains("background:#123456;") })
         assertEquals(2, allNodes(screen).count { it.attributes["class"] == "mk" })
+    }
+
+    @Test
+    fun aMaskCoversTheViewsEmbeddedInIt() {
+        val s = compose {
+            Column {
+                Box(Modifier.tracewayMask()) {
+                    AndroidView(factory = { TextView(it).apply { text = "secret blur"; setOnClickListener { } } })
+                }
+                AndroidView(factory = { TextView(it).apply { text = "secret own" } }, modifier = Modifier.tracewayMask())
+                Box(Modifier.testTag("traceway-mask")) { AndroidView(factory = { TextView(it).apply { text = "secret tag" } }) }
+                AndroidView(factory = { TextView(it).apply { text = "visible view" } })
+                Text("visible text")
+            }
+        }
+        val screen = s.screen()
+        // The embedded views are walked as views, after the composition they are in.
+        assertEquals(listOf("visible text", "****** ****", "****** ***", "****** ***", "visible view"), texts(screen))
+        // A tap on a masked embedded view says where it was, not what the view shows.
+        val (x, y) = position(screen, withText(screen, "****** ****")!!)
+        val tap = describeTap(ViewPath.pathAt(s.activity.window.decorView, s.px(x + 4f).toFloat(), s.px(y + 4f).toFloat())!!)!!
+        assertEquals(null, tap.text)
+    }
+
+    @Test
+    fun aMaskCoversAnEmbeddedViewItsContainerClipsAway() {
+        val s = compose {
+            // Scrolled out of a container that clips it, Compose does not draw the view, but it is still laid out there.
+            Box(Modifier.size(300.dp, 100.dp).clipToBounds()) {
+                Box(Modifier.offset(y = 150.dp).tracewayMask()) {
+                    AndroidView(factory = { TextView(it).apply { text = "secret hidden" } })
+                }
+                Box(Modifier.offset(y = 250.dp)) {
+                    Box(Modifier.tracewayMask()) { AndroidView(factory = { TextView(it).apply { text = "secret nested" } }) }
+                }
+            }
+        }
+        val text = allText(s.screen())
+        assertFalse(text, text.contains("secret"))
+    }
+
+    @Test
+    fun aBlankMaskLeavesNothingOfTheViewsEmbeddedInIt() {
+        val s = compose {
+            Column {
+                Box(Modifier.tracewayMask(TracewayMaskMode.blank(0xFF123456.toInt()))) {
+                    AndroidView(factory = { TextView(it).apply { text = "secret blank" } })
+                }
+                Box(Modifier.testTag("traceway-blank")) { AndroidView(factory = { TextView(it).apply { text = "secret tag" } }) }
+                AndroidView(factory = { TextView(it).apply { text = "visible view" } })
+            }
+        }
+        val screen = s.screen()
+        assertEquals("nothing is drawn over the blank boxes", listOf("visible view"), texts(screen))
+        assertEquals(2, allNodes(screen).count { it.attributes["class"] == "mk" })
+        assertTrue(styles(screen).any { it.contains("background:#123456;") })
     }
 
     @Test

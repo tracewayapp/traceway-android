@@ -149,6 +149,10 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     private var screenPrev: VNode? = null
     private var keyboardPrev: VNode? = null
     private var composeCapture: WireframeComposeCapture? = null
+
+    /** While the views under a Compose view are walked: what its masks cover, and the view itself. */
+    private var composeMasks: ComposeMasks? = null
+    private var composeMasked: View? = null
     private var composeChecked = false
     private val rectF = RectF()
     private val rect = Rect()
@@ -529,6 +533,16 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             return
         }
         if (own != null) m = MASK_BLUR
+        // A view a composition embeds (an `AndroidView`): its holder is a child of the Compose view's one host
+        // of views, placed where its node is in the composition. Under a Compose mask it is masked like one.
+        val masks = composeMasks
+        if (masks != null && v.parent?.parent === composeMasked) {
+            when (masks.over(v.left.toFloat(), v.top.toFloat(), v.right.toFloat(), v.bottom.toFloat())) {
+                // The mask's box is drawn there already, in its place.
+                ComposeMasks.BLANK -> return
+                ComposeMasks.BLUR -> m = MASK_BLUR
+            }
+        }
         val rec = rec(v)
         val rl = (left - ox) * inv
         val rt = (top - oy) * inv
@@ -714,14 +728,25 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                 ccr = min(cr, left + w)
                 ccb = min(cb, top + h)
             }
+            // The Compose view around this one, when this one is embedded in it.
+            val outerMasks = composeMasks
+            val outerMasked = composeMasked
             if (compose) {
-                composeCapture?.capture(v, rec, kids, m)
+                composeMasks = composeCapture?.capture(v, rec, kids, m)
+                composeMasked = v
             }
-            tabIndicator(v, rec, kids, 0f, 0f)
-            if (rec.wrap) {
-                kids.add(scroll(v, rec, lx, ly, w, h, ccl, cct, ccr, ccb, m))
-            } else {
-                visitChildren(v, kids, lx, ly, lx, ly, ccl, cct, ccr, ccb, m)
+            try {
+                tabIndicator(v, rec, kids, 0f, 0f)
+                if (rec.wrap) {
+                    kids.add(scroll(v, rec, lx, ly, w, h, ccl, cct, ccr, ccb, m))
+                } else {
+                    visitChildren(v, kids, lx, ly, lx, ly, ccl, cct, ccr, ccb, m)
+                }
+            } finally {
+                if (compose) {
+                    composeMasks = outerMasks
+                    composeMasked = outerMasked
+                }
             }
             if (fg != null) foregroundNode(rec, kids, fg)
             sb.setLength(0)
