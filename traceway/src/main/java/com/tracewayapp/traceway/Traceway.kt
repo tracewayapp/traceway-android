@@ -373,7 +373,11 @@ object Traceway {
         guarded("flush") { client?.flush(timeoutMs) }
     }
 
-    /** Flushes (as [flush] does, 2 s at most on the main thread) and stops Traceway. Blocks: call it off the main thread. */
+    /**
+     * Flushes (as [flush] does) and stops Traceway. Blocks: on the main thread for 2 s at most in all, whatever
+     * [timeoutMs] says, with the rest of the shutdown finishing on a thread of its own; call it off the main
+     * thread to have everything sent before it returns.
+     */
     @JvmStatic
     @JvmOverloads
     fun shutdown(timeoutMs: Long = 10_000) {

@@ -899,6 +899,63 @@ class CrashSafetyTest {
         assertTrue("$offMain ms", offMain >= 2_600L)
     }
 
+    @Test
+    fun aShutdownOnTheMainThreadDoesNotWaitForAStartThatHasNotFinished() {
+        // The start thread has not run yet: the SDK is not ready, and will not be while the main thread waits.
+        val c = TracewayClient.initialize(
+            app,
+            TracewayOptions(token = "tok", baseUrl = "https://traceway.test", remoteConfig = false),
+            TracewayTestOverrides(logExporter = logs, spanExporter = spans, http = http, scheduler = scheduler, startThread = { }),
+        )
+        assertSame("Robolectric runs the test on the main thread", Looper.getMainLooper().thread, Thread.currentThread())
+        val began = System.nanoTime()
+        c.shutdown(12_000)
+        val onMain = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began)
+        // 2 s, as flush(): far from the 12 s asked for, which would be an ANR.
+        assertTrue("$onMain ms", onMain < 7_000L)
+    }
+
+    /** Its exports complete when the test says so: a request in flight to a server that does not answer. */
+    private class StuckLogs : LogRecordExporter {
+        private val pending = ArrayList<CompletableResultCode>()
+        val shutDown = java.util.concurrent.CountDownLatch(1)
+
+        override fun export(logs: Collection<LogRecordData>): CompletableResultCode {
+            val code = CompletableResultCode()
+            synchronized(pending) { pending.add(code) }
+            return code
+        }
+
+        fun release() = synchronized(pending) { pending.forEach { it.succeed() } }
+
+        override fun flush(): CompletableResultCode = CompletableResultCode.ofSuccess()
+
+        override fun shutdown(): CompletableResultCode {
+            shutDown.countDown()
+            return CompletableResultCode.ofSuccess()
+        }
+    }
+
+    @Test
+    fun aShutdownOnTheMainThreadLeavesAnExportInFlightToTheBackground() {
+        val stuck = StuckLogs()
+        val c = TracewayClient.initializeForTest(
+            CONNECTION,
+            TracewayOptions(),
+            TracewayTestOverrides(logExporter = stuck, spanExporter = spans, http = http, scheduler = scheduler, random = { 0.5 }),
+        )
+        assertSame("Robolectric runs the test on the main thread", Looper.getMainLooper().thread, Thread.currentThread())
+        c.captureMessage("on its way when the app shuts the SDK down")
+        val began = System.nanoTime()
+        c.shutdown(60_000)
+        val onMain = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began)
+        // The flush had its 2 s; the processors' last export, stuck behind the request, is not the main thread's to wait for.
+        assertSame("the main thread waited for the whole shutdown, $onMain ms", c, TracewayClient.instance)
+        // The request ends: the shutdown finishes on its own.
+        stuck.release()
+        assertTrue("the exporter is shut down in the background", stuck.shutDown.await(20, TimeUnit.SECONDS))
+    }
+
     // ---- the helper itself -----------------------------------------------------------
 
     @Test

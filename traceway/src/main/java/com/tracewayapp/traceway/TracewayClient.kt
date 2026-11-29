@@ -1781,15 +1781,26 @@ class TracewayClient private constructor(
         }
     }
 
-    /** Flushes (up to [timeoutMs]) and stops the SDK. [Traceway.init] starts it again. Blocks. */
+    /**
+     * Flushes (up to [timeoutMs]) and stops the SDK. [Traceway.init] starts
+     * it again. Blocks the calling thread: on the main thread for
+     * [MAIN_THREAD_FLUSH_MS] (2 s) at most in all, as [flush] does, whatever
+     * [timeoutMs] says; what the processors still export after that (a
+     * request in flight to a server that does not answer) is waited for on
+     * a thread of its own, which then ends the shutdown.
+     */
     @JvmOverloads
     fun shutdown(timeoutMs: Long = 10_000) {
         synchronized(shutdownLock) {
             if (isShutdown || shuttingDown) return
             shuttingDown = true
         }
+        // On the main thread every wait below shares one deadline: a longer one would be an ANR (5 s).
+        val onMain = isMainThread()
+        val deadline = System.currentTimeMillis() + maxOf(0L, minOf(timeoutMs, MAIN_THREAD_FLUSH_MS))
+        fun left() = maxOf(1L, deadline - System.currentTimeMillis())
         // Every part on its own: one that fails must not leave the others (hooks, threads) behind.
-        guarded("shutdown wait") { awaitQuietly(readyLatch, timeoutMs) }
+        guarded("shutdown wait") { awaitQuietly(readyLatch, if (onMain) left() else timeoutMs) }
         guarded("shutdown session") {
             synchronized(lock) {
                 sessions?.current?.let { emitSessionEnd(it, scheduler.now()) }
@@ -1798,7 +1809,7 @@ class TracewayClient private constructor(
             }
         }
         guarded("shutdown vitals") { vitals?.stop() }
-        flush(timeoutMs)
+        if (onMain) guarded("flush") { flushUnguarded(left()) } else flush(timeoutMs)
         guarded("shutdown metrics") { metrics.stop() }
         isShutdown = true
         guarded("shutdown timers") {
@@ -1822,17 +1833,38 @@ class TracewayClient private constructor(
         // What the processors still export from here is written to disk, for the next start, not sent; without a
         // place on disk it is sent.
         if (keepsOnDisk()) setPersistOnly(true)
-        guarded("shutdown providers") {
-            loggerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
-            tracerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
+        val finish = {
+            guarded("shutdown providers") {
+                loggerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
+                tracerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
+            }
+            // After the processors' last export: a batch that fails then is still queued on disk for the next start.
+            guarded("shutdown outbox") {
+                outbox?.dispose()
+                tracewayOutbox?.dispose()
+            }
+            guarded("shutdown scheduler") { scheduler.shutdown() }
+            synchronized(Companion) { if (current === this) current = null }
         }
-        // After the processors' last export: a batch that fails then is still queued on disk for the next start.
-        guarded("shutdown outbox") {
-            outbox?.dispose()
-            tracewayOutbox?.dispose()
+        if (!onMain) {
+            finish()
+            return
         }
-        guarded("shutdown scheduler") { scheduler.shutdown() }
-        synchronized(Companion) { if (current === this) current = null }
+        // The processors' last export can be stuck behind a request in flight (2 s each to give up on): that wait
+        // is not the main thread's, which only waits for what is left of its 2 s.
+        val done = CountDownLatch(1)
+        val started = guarded("shutdown thread", false) {
+            Thread({
+                try {
+                    finish()
+                } finally {
+                    done.countDown()
+                }
+            }, "TracewayShutdown").apply { isDaemon = true }.start()
+            true
+        }
+        // No thread to be had: the end of the shutdown is not left undone.
+        if (started) awaitQuietly(done, left()) else finish()
     }
 
     private val shutdownLock = Any()

@@ -615,5 +615,4 @@ class WireframeRecorderTest {
         scheduler.advance(10)
         assertFalse("nothing is on screen once stopped", recorder.hasFrames(scheduler.now() - 5, scheduler.now()))
     }
-
 }
