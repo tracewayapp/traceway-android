@@ -1,5 +1,6 @@
 package com.tracewayapp.traceway.internal
 
+import android.net.TrafficStats
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -35,8 +36,26 @@ internal fun interface HttpTransport {
  * is pulled into the app. A response sent gzip-compressed is inflated.
  */
 internal object UrlConnectionTransport : HttpTransport {
+    /**
+     * The traffic stats tag of the SDK's sockets ("TW" and 1). A socket opened on a thread without a tag is an
+     * untagged one to StrictMode: an app whose debug build runs `VmPolicy.Builder().detectAll().penaltyDeath()`
+     * would be killed by the SDK's first upload.
+     */
+    const val STATS_TAG = 0x54570001
+
     override fun post(url: String, headers: Map<String, String>, body: ByteArray, timeoutMs: Int): HttpResponse {
         var conn: HttpURLConnection? = null
+        // A tag the caller set (never on the SDK's own threads) is left as it is.
+        val tagged = try {
+            if (TrafficStats.getThreadStatsTag() == -1) {
+                TrafficStats.setThreadStatsTag(STATS_TAG)
+                true
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
         return try {
             conn = URL(url).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
@@ -71,6 +90,12 @@ internal object UrlConnectionTransport : HttpTransport {
             try {
                 conn?.disconnect()
             } catch (_: Throwable) {
+            }
+            if (tagged) {
+                try {
+                    TrafficStats.clearThreadStatsTag()
+                } catch (_: Throwable) {
+                }
             }
         }
     }
