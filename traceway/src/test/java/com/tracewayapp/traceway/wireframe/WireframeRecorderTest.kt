@@ -533,4 +533,87 @@ class WireframeRecorderTest {
         assertEquals("frames after the reset are kept", 1, recorder.bufferedFrameCount)
     }
 
+    /** A thread whose tasks wait until the test runs them, so that a test decides how two threads interleave. */
+    private class SteppedThread : MainThread {
+        private val queue = ArrayList<() -> Unit>()
+        private val timers = ArrayList<() -> Unit>()
+
+        override fun isCurrent(): Boolean = false
+
+        override fun post(delayMs: Long, task: () -> Unit): com.tracewayapp.traceway.internal.Cancellable {
+            val list = if (delayMs > 0) timers else queue
+            list.add(task)
+            return com.tracewayapp.traceway.internal.Cancellable { list.remove(task) }
+        }
+
+        /** Runs what was posted before this call. */
+        fun run() = drain(queue)
+
+        /** Runs the delayed tasks posted before this call: their time has come. */
+        fun runTimers() = drain(timers)
+
+        private fun drain(list: ArrayList<() -> Unit>) {
+            val due = ArrayList(list)
+            list.clear()
+            due.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `a frame read before the buffer was cleared is dropped though it arrives after the reset`() {
+        val main = SteppedThread()
+        val capture = SteppedThread()
+        source.maskAllInputs = false
+        source.screen = rows.screen(1) { "typed $it" }
+        val recorder = WireframeRecorder(50, 10, source, main, scheduler::now, captureThread = capture)
+        recorder.start()
+        main.run() // observes the screen and asks for a capture
+        capture.run() // the tick, which posts the read
+        main.run() // the read: its frame is on its way to the capture thread
+        assertEquals(1, source.captures)
+
+        // Masking is switched on: what was recorded is dropped, and the reset runs on the main thread right after the read.
+        recorder.maskAllInputs = true
+        source.screen = rows.screen(1) { "***** $it" }
+        recorder.clearBuffer()
+        main.run()
+        assertEquals(1, source.resets)
+        // Only now does the capture thread get to the frame that was read before the change.
+        capture.run()
+        assertEquals("it shows what was typed", 0, recorder.bufferedFrameCount)
+        main.run()
+        capture.run()
+        assertEquals("the screen as it is masked", 1, recorder.bufferedFrameCount)
+        scheduler.advance(10)
+        val clip = Json.stringify(recorder.captureRecording("c")!!.events)
+        assertFalse(clip, clip.contains("typed"))
+    }
+
+    @Test
+    fun `a frame read before the recorder stopped does not come after its blank screen`() {
+        val main = SteppedThread()
+        val capture = SteppedThread()
+        source.screen = rows.screen(1)
+        val recorder = WireframeRecorder(50, 10, source, main, scheduler::now, captureThread = capture)
+        recorder.start()
+        main.run()
+        capture.run()
+        main.run()
+        capture.run()
+        assertEquals(1, recorder.bufferedFrameCount)
+        scheduler.advance(300)
+        source.screen = rows.screen(2)
+        source.draw()
+        capture.runTimers() // the next look: the screen changed
+        main.run() // the read
+        assertEquals(2, source.captures)
+        // The recorder is switched off before the capture thread gets to the frame.
+        recorder.stop()
+        main.run()
+        capture.run()
+        assertEquals("the screen, then nothing", 2, recorder.bufferedFrameCount)
+        scheduler.advance(10)
+        assertFalse("nothing is on screen once stopped", recorder.hasFrames(scheduler.now() - 5, scheduler.now()))
+    }
+
 }

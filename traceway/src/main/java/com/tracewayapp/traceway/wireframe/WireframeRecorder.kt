@@ -135,6 +135,13 @@ internal class WireframeRecorder(
     /** [clearBuffer]s whose reset has not run yet: a frame captured meanwhile may share nodes with the ones dropped. */
     private var pendingResets = 0
 
+    /**
+     * Counts what makes a read under way void: a reset that ran, the recorder stopped, the app gone to the
+     * background. A read notes it on the main thread before it looks at the screen, and its frame is kept only
+     * when it is still the same: the frame reaches the ring later, from the capture thread.
+     */
+    private var epoch = 0
+
     @Volatile
     private var running = false
 
@@ -212,6 +219,7 @@ internal class WireframeRecorder(
         synchronized(lock) {
             if (!running) return
             running = false
+            epoch++
         }
         onMain { halt() }
         pushBlank()
@@ -239,7 +247,11 @@ internal class WireframeRecorder(
             try {
                 source.reset()
             } finally {
-                synchronized(lock) { pendingResets-- }
+                synchronized(lock) {
+                    pendingResets--
+                    // A frame read before this reset shows what was dropped, whenever it arrives.
+                    epoch++
+                }
             }
             if (running && !paused) captureSoon()
         }
@@ -255,6 +267,7 @@ internal class WireframeRecorder(
         synchronized(lock) {
             if (pause == paused) return
             paused = pause
+            if (pause) epoch++
         }
         if (pause) {
             pushBlank()
@@ -382,6 +395,7 @@ internal class WireframeRecorder(
     private fun read(startMs: Long, startNanos: Long) {
         var frame: WireframeFrame? = null
         var readNanos = 0L
+        val epoch = synchronized(lock) { epoch }
         if (running && !paused) {
             val t0 = nanos()
             try {
@@ -396,13 +410,13 @@ internal class WireframeRecorder(
             }
             readNanos = nanos() - t0
         }
-        captureThread.post(0) { finish(frame, startMs, readNanos, startNanos) }
+        captureThread.post(0) { finish(frame, epoch, startMs, readNanos, startNanos) }
     }
 
-    /** Capture thread: keeps the frame and times the capture. */
-    private fun finish(frame: WireframeFrame?, startMs: Long, readNanos: Long, startNanos: Long) {
+    /** Capture thread: keeps the frame, unless what it was read under is over, and times the capture. */
+    private fun finish(frame: WireframeFrame?, epoch: Int, startMs: Long, readNanos: Long, startNanos: Long) {
         busy = false
-        if (frame != null) push(frame)
+        if (frame != null) push(frame, epoch)
         pacer.captured(startMs, readNanos, nanos() - startNanos)
         if (debug && pacer.captures % 200 == 0L) {
             val (main, total) = pacer.averagesMs()
@@ -422,10 +436,14 @@ internal class WireframeRecorder(
     )
 
     /** Adds a frame the source made; tests call it with frames of their own. */
-    fun push(frame: WireframeFrame) {
+    fun push(frame: WireframeFrame) = push(frame, synchronized(lock) { epoch })
+
+    /** Adds a frame read while [epoch] was the recorder's. */
+    private fun push(frame: WireframeFrame, epoch: Int) {
         synchronized(lock) {
-            // Captured across a clearBuffer: it may show what the frames dropped showed.
-            if (pendingResets > 0) return
+            // Captured across a clearBuffer: it may show what the frames dropped showed. Read before a reset that
+            // ran since, or before the blank screen of a stop or of the background: it is not what comes after them.
+            if (pendingResets > 0 || epoch != this.epoch) return
             val last = frames.lastOrNull()
             if (last != null && last.screen === frame.screen && last.sameSize(frame)) return
             frames.add(frame)
