@@ -20,7 +20,8 @@ import java.util.concurrent.CopyOnWriteArrayList
  * screen, or again after `Traceway.shutdown`) cannot be seen starting: while
  * a window of the app shows at [install] the app is in the foreground, and
  * the stop of such an activity ends it unless one started since is still
- * on screen.
+ * on screen. An activity started since that stops over it (a translucent
+ * one that closes) does not.
  */
 internal class AppLifecycle(private val application: Application) : Application.ActivityLifecycleCallbacks {
     interface Listener {
@@ -99,10 +100,12 @@ internal class AppLifecycle(private val application: Application) : Application.
             if (!startedBefore) return
             startedBefore = false
         }
-        if (started.isNotEmpty() || !isForeground) return
+        // An activity from before the install may still be on screen, under the one that just stopped (a dialog-themed
+        // or translucent activity closed over it): the app is in the foreground until that one stops too.
+        if (started.isNotEmpty() || startedBefore || !isForeground) return
         val goBackground = Runnable {
             pendingBackground = null
-            if (started.isEmpty() && isForeground) {
+            if (started.isEmpty() && !startedBefore && isForeground) {
                 isForeground = false
                 each { it.onBackground() }
             }

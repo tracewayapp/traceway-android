@@ -1002,12 +1002,15 @@ class TracewayClientTest {
         scheduler.advance(20 * 60_000L)
         exits.add(ExitRecord(ExitReasons.REASON_ANR, scheduler.nowMs - 20_000, 4321, "shop", "Input dispatching timed out") { java.io.ByteArrayInputStream(fixture("anr_blocked.txt")) })
         exits.add(ExitRecord(ExitReasons.REASON_LOW_MEMORY, scheduler.nowMs - 10_000, 6000, "shop", null))
-        http.clear()
-        // The run that reads them is killed a second later (a crash loop, a push), long before the metrics timer.
+        // The run that reads them is killed a second later (a crash loop, a push), long before the metrics timer,
+        // and without a network.
+        http.handler = { HttpResponse(0) }
         start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 9999)
         scheduler.advance(1000)
         TracewayClient.killForTest()
 
+        http.handler = { request -> serve(request) }
+        http.clear()
         val later = ManualScheduler(nowMs = scheduler.now() + 60_000)
         val third = start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 10_000, scheduler = later)
         third.flush(2000)
