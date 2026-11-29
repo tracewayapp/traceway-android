@@ -588,6 +588,16 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         }
     }
 
+    /**
+     * The child of [g] at [i] when [g] is the view that holds it. A group can list views another group holds:
+     * React Native's modal host lists the views of its dialog, which are attached to the dialog's own window.
+     * Those are captured there, once; walked from both, a view would be on the page twice under one id.
+     */
+    private fun ownChild(g: ViewGroup, i: Int): View? {
+        val c = g.getChildAt(i) ?: return null
+        return if (c.parent === g) c else null
+    }
+
     private fun visitChildrenInOrder(
         g: ViewGroup, n: Int, out: ArrayList<VNode>,
         ox: Float, oy: Float, px: Float, py: Float,
@@ -595,14 +605,14 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     ) {
         var lifted = false
         for (i in 0 until n) {
-            if (g.getChildAt(i).z != 0f) {
+            if ((g.getChildAt(i)?.z ?: 0f) != 0f) {
                 lifted = true
                 break
             }
         }
         if (!lifted) {
             for (i in 0 until n) {
-                val c = g.getChildAt(i) ?: continue
+                val c = ownChild(g, i) ?: continue
                 visitSafely(c, out, ox, oy, px, py, cl, ct, cr, cb, mask)
             }
             return
@@ -614,8 +624,8 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         for (i in 0 until n) {
             // Insertion sort by z keeps equal ones in list order, as Android draws them.
             var j = i
-            val z = g.getChildAt(i).z
-            while (j > 0 && g.getChildAt(order[start + j - 1]).z > z) {
+            val z = g.getChildAt(i)?.z ?: 0f
+            while (j > 0 && (g.getChildAt(order[start + j - 1])?.z ?: 0f) > z) {
                 order[start + j] = order[start + j - 1]
                 j--
             }
@@ -623,7 +633,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         }
         try {
             for (k in 0 until n) {
-                val c = g.getChildAt(order[start + k]) ?: continue
+                val c = ownChild(g, order[start + k]) ?: continue
                 visitSafely(c, out, ox, oy, px, py, cl, ct, cr, cb, mask)
             }
         } finally {
@@ -656,7 +666,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         var overflowsPadding = false
         val n = v.childCount
         for (i in 0 until n) {
-            val c = v.getChildAt(i) ?: continue
+            val c = ownChild(v, i) ?: continue
             if (c.visibility != View.VISIBLE) continue
             val l = c.left + c.translationX - sx
             val t = c.top + c.translationY - sy
