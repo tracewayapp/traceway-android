@@ -926,6 +926,73 @@ class TracewayClientTest {
         assertNotNull(update.attr("traceway.replay.image_bytes"))
     }
 
+    private fun uploadedSegments() = http.to(RECORDINGS_URL).flatMap { com.tracewayapp.traceway.replay.segmentsOf(it) }
+
+    @Test
+    fun shutdownUploadsAStreamingSessionsLastSeconds() {
+        val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
+        val source = FakeReplaySource()
+        client.setReplaySource(source)
+        // Three seconds after the last segment was cut.
+        scheduler.advance(13_000)
+        val session = client.currentSessionId
+        val end = scheduler.now()
+        client.shutdown(2000)
+        assertEquals("the session is recorded up to the shutdown", end, source.captures.lastOrNull()?.until)
+        val last = uploadedSegments().last { it["sessionId"] == session }
+        assertEquals(com.tracewayapp.traceway.internal.Rfc3339.format(end), last["endedAt"])
+    }
+
+    @Test
+    fun shutdownKeepsTheSegmentsNotSentYetForTheNextStart() {
+        val state = tmp.newFolder("replay")
+        // The server is down for replays: segments wait for a retry.
+        http.handler = { request -> if (request.url == RECORDINGS_URL) HttpResponse(503) else serve(request) }
+        val options = TracewayOptions(screenCapture = true, recordAllSessions = true)
+        val client = start(options, stateDir = state)
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(13_000)
+        val session = client.currentSessionId
+        client.shutdown(2000)
+        val spool = File(recoveryDirectory(state), "recordings")
+        assertTrue("they wait on disk", spool.listFiles().orEmpty().isNotEmpty())
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        val next = start(options, stateDir = state, scheduler = ManualScheduler(nowMs = scheduler.now() + 1000))
+        next.setReplaySource(FakeReplaySource())
+        next.flush(2000)
+        assertTrue("and go up at the next start", uploadedEvents(session) > 0)
+    }
+
+    @Test
+    fun aCrashKeepsAStreamingSessionsLastSecondsForTheNextStart() {
+        val state = tmp.newFolder("replay")
+        val options = TracewayOptions(screenCapture = true, recordAllSessions = true)
+        val client = start(options, stateDir = state)
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(13_000)
+        val session = client.currentSessionId
+        val crashedAt = scheduler.now()
+        // Nothing leaves the device any more.
+        http.handler = { HttpResponse(0) }
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        TracewayClient.killForTest()
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        val next = start(options, stateDir = state, scheduler = ManualScheduler(nowMs = scheduler.now() + 1000))
+        next.setReplaySource(FakeReplaySource())
+        next.flush(2000)
+        val segments = uploadedSegments()
+        assertTrue("the crash's own clip: $segments", segments.any { it.containsKey("exceptionId") })
+        val ended = com.tracewayapp.traceway.internal.Rfc3339.format(crashedAt)
+        assertTrue(
+            "and the session's last segment, up to the crash: ${segments.map { it["sessionId"] to it["endedAt"] }}",
+            segments.any { it["sessionId"] == session && !it.containsKey("exceptionId") && it["endedAt"] == ended },
+        )
+    }
+
     @Test
     fun sessionEventsReportTheCaptureRateAndTheDroppedCaptures() {
         val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))

@@ -142,6 +142,9 @@ private const val FALLBACK_STACK_FRAMES = 500
 /** How long the crash handler may hold the crashing thread before handing the crash to the platform. */
 private const val CRASH_BUDGET_MS = 2500L
 
+/** What must be left of [CRASH_BUDGET_MS] for the crash handler to cut a streaming session's last segment. */
+private const val CRASH_SEGMENT_MIN_MS = 1000L
+
 /** `traceway.collection.health` waits this long after the first drop, then twice as long each time, up to [MAX_HEALTH_DELAY_MS]. */
 private const val HEALTH_DELAY_MS = 1_000L
 private const val MAX_HEALTH_DELAY_MS = 300_000L
@@ -1807,6 +1810,9 @@ class TracewayClient private constructor(
         guarded("shutdown wait") { awaitQuietly(readyLatch, if (onMain) left() else timeoutMs) }
         guarded("shutdown session") {
             synchronized(lock) {
+                // A streaming session's seconds since its last segment: cut before the session's end, which counts
+                // them, and before the flush below, which sends them.
+                guarded("shutdown segment") { replay.cutNow() }
                 sessions?.current?.let { emitSessionEnd(it, scheduler.now()) }
                 // The session may go on after a restart: its memory is observed when it ends.
                 if (options.captureMetrics) memoryPeaks.remember(sessions?.currentId)
@@ -1838,6 +1844,8 @@ class TracewayClient private constructor(
         // place on disk it is sent.
         if (keepsOnDisk()) setPersistOnly(true)
         val finish = {
+            // The clips the flush could not send (the device is offline) wait on disk for the next start.
+            guarded("shutdown replay spool") { replay.spool() }
             guarded("shutdown providers") {
                 loggerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
                 tracerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
@@ -1938,6 +1946,9 @@ class TracewayClient private constructor(
             // The batch processors may still hold records from just before the crash.
             logSink?.forceFlush()?.join(minOf(300L, left()), TimeUnit.MILLISECONDS)
             spanSink?.forceFlush()?.join(minOf(150L, left()), TimeUnit.MILLISECONDS)
+            // A streaming session's seconds since its last segment, while the budget has room: assembled here and
+            // spooled with the crash's clip, for the next start to upload.
+            if (left() >= CRASH_SEGMENT_MIN_MS) guarded("crash segment") { synchronized(lock) { replay.cutNow() } }
             replay.spool(waitForClipsMs = minOf(500L, left()))
             val (session, entries) = synchronized(lock) {
                 saveTriggerProgress(now = true)

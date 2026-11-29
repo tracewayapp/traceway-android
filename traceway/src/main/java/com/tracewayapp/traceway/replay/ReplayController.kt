@@ -233,9 +233,10 @@ internal class ReplayController(
      * [session] overrides the current session, for the one that just ended.
      * A [timed] cut waits while an earlier clip is still being assembled: on
      * a device too slow to keep up the next segment covers more instead of
-     * clips piling up in memory.
+     * clips piling up in memory. [sync] assembles the segment on the calling
+     * thread.
      */
-    private fun cutSegment(session: String? = null, timed: Boolean = false) {
+    private fun cutSegment(session: String? = null, timed: Boolean = false, sync: Boolean = false) {
         val source = source
         val id = session ?: sessionId()
         if (source == null || id == null || mode != Mode.STREAM) return
@@ -248,7 +249,7 @@ internal class ReplayController(
         // window would send the same full snapshot (pictures included) for as long as the session lasts.
         if (streamed && !source.hasChanges(since, until)) return
         streamed = true
-        encode(since, until, session = id, index = nextSegmentIndex())
+        encode(since, until, session = id, index = nextSegmentIndex(), sync = sync)
     }
 
     private fun encode(
@@ -343,6 +344,14 @@ internal class ReplayController(
 
     /** The app went to the background and may be killed there: a streaming session uploads what it has. */
     fun onPaused() = cutSegment()
+
+    /**
+     * The SDK stops or the process is about to die: a streaming session's
+     * seconds since its last segment become a segment now, assembled on the
+     * calling thread, so that it is counted and can be sent or spooled
+     * before the caller goes on.
+     */
+    fun cutNow() = cutSegment(sync = true)
 
     /** Completes once the clips being assembled are and the transport tried to send them. */
     fun drain(): CompletableResultCode {
