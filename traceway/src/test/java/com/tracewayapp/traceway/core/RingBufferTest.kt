@@ -1,6 +1,7 @@
 package com.tracewayapp.traceway.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,21 @@ class RingBufferTest {
         assertTrue(buffer.snapshot().isEmpty())
         assertEquals(0L, buffer.totalBytes)
         assertEquals(4, buffer.evictedCount)
+    }
+
+    @Test
+    fun `evicting the oldest entries does not copy the rest`() {
+        val buffer = RingBuffer<String>(maxBytes = 1000, maxAgeMs = 100_000, now = { 1000L })
+        val storage = RingBuffer::class.java.getDeclaredField("entries").apply { isAccessible = true }
+        for (i in 0 until 100) buffer.push(entry(1000, "console", "e$i", bytes = 10))
+        val full = storage.get(buffer)
+        // A full buffer evicts on every push, on the thread that records: the entries that stay are not moved
+        // into a new list each time.
+        for (i in 100 until 5000) buffer.push(entry(1000, "console", "e$i", bytes = 10))
+        assertEquals(4900, buffer.evictedCount)
+        assertSame("the same storage after 4900 evictions", full, storage.get(buffer))
+        assertEquals((4900 until 5000).map { "e$it" }, buffer.snapshot().map { it.item })
+        assertEquals(1000L, buffer.totalBytes)
     }
 
     @Test
