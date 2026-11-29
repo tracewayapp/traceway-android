@@ -23,10 +23,14 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(TextView(this).apply { text = "Traceway minified check" })
         Traceway.captureMessage("minified check: a log record")
-        Traceway.startInteraction("minified check").end()
         Traceway.metric("minified.check", 1.0)
         Traceway.captureException(IllegalStateException("minified check: an exception"))
         Thread {
+            // flush waits until the SDK has started. An interaction records nothing in the first moments after
+            // Traceway.init, while the SDK starts on its own thread, and whether this activity is created before
+            // or after that is a race: the span of the check is made once it is over.
+            Traceway.flush(20_000)
+            Traceway.startInteraction("minified check").end()
             Traceway.flush(20_000)
             Log.i(TAG, "flushed")
         }.start()
