@@ -619,14 +619,12 @@ class WireframeRecorderTest {
     @Test
     fun `the wall clock set back stalls neither the captures nor the clips`() {
         // The wall clock stamps frames and touches; captures are paced on a clock that only goes forward.
-        var wall = 1_700_000_000_000L
         val steady = ManualScheduler()
+        var ahead = 0L
+        val wall = { steady.now() + ahead }
         source.screen = rows.screen(0)
-        val recorder = WireframeRecorder(50, 5, source, ManualMainThread(steady), { wall }, nanos = { steady.now() * 1_000_000L })
-        fun pass(ms: Long) {
-            wall += ms
-            steady.advance(ms)
-        }
+        val recorder = WireframeRecorder(50, 5, source, ManualMainThread(steady), wall, nanos = { steady.now() * 1_000_000L })
+        fun pass(ms: Long) = steady.advance(ms)
         recorder.start()
         steady.runDue()
         for (i in 1..3) {
@@ -642,16 +640,16 @@ class WireframeRecorderTest {
         assertEquals(4, recorder.bufferedFrameCount)
 
         // A time sync, or the user: ten minutes back.
-        wall -= 600_000
+        ahead -= 600_000
         pass(1000)
         // What was recorded is as old as it was, on the clock as it is now: an exception gets its clip of the last
         // seconds, the tap included.
-        val still = recorder.captureRecording("still", wall - 30_000, wall)
+        val still = recorder.captureRecording("still", wall() - 30_000, wall())
         assertNotNull("a clip of what was just recorded", still)
         assertEquals(listOf("row 0", "row 1", "row 2", "row 3"), Mirror().apply { play(still!!.events) }.texts())
         assertEquals(listOf(7, 9, 2), still!!.events.filter { it["type"] == 3 && data(it)["source"] == 2 }.map { data(it)["type"] })
-        assertTrue(still.events.all { (it["timestamp"] as Long) <= wall })
-        assertEquals("from the first frame, as long ago as it was", wall - 4900, still.startedAtMs)
+        assertTrue(still.events.all { (it["timestamp"] as Long) <= wall() })
+        assertEquals("from the first frame, as long ago as it was", wall() - 4900, still.startedAtMs)
 
         // Captures go on at once, and their frames are kept.
         source.screen = rows.screen(4)
@@ -664,13 +662,13 @@ class WireframeRecorderTest {
         recorder.pointerMove(1, 35f, 45f, touch = true)
         recorder.pointerUp(1, 35f, 45f, touch = true, tap = false)
         pass(500)
-        assertTrue(recorder.hasFrames(wall - 30_000, wall))
-        assertTrue(recorder.hasChanges(wall - 1000, wall))
-        val clip = recorder.captureRecording("after", wall - 30_000, wall)!!
+        assertTrue(recorder.hasFrames(wall() - 30_000, wall()))
+        assertTrue(recorder.hasChanges(wall() - 1000, wall()))
+        val clip = recorder.captureRecording("after", wall() - 30_000, wall())!!
         assertEquals(listOf("row 0", "row 1", "row 2", "row 3", "row 4"), Mirror().apply { play(clip.events) }.texts())
         val times = clip.events.map { it["timestamp"] as Long }
         assertEquals("in time order", times.sorted(), times)
-        assertTrue("all of it on the clock as it is now", times.all { it <= wall })
+        assertTrue("all of it on the clock as it is now", times.all { it <= wall() })
         val touches = clip.events.filter { it["type"] == 3 && data(it)["source"] != 0 }
         assertEquals("the tap from before, then the new touch with its moves", 3 + 4, touches.size)
     }
