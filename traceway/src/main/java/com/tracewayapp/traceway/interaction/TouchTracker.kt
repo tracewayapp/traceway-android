@@ -7,22 +7,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.ActionMode
 import android.view.InputDevice
-import android.view.KeyEvent
-import android.view.KeyboardShortcutGroup
-import android.view.Menu
-import android.view.MenuItem
 import android.view.MotionEvent
-import android.view.SearchEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import android.view.Window
-import android.view.WindowManager
-import android.view.accessibility.AccessibilityEvent
 import android.widget.PopupWindow
-import androidx.annotation.RequiresApi
 import com.tracewayapp.traceway.guarded
 import com.tracewayapp.traceway.wireframe.WindowList
 import java.lang.ref.WeakReference
@@ -564,13 +555,17 @@ internal class WindowState {
     }
 }
 
-/** Delegates every call to [delegate]; reports touch and hover events to [tracker] first. */
+/**
+ * Delegates every call to [delegate] ([ForwardingWindowCallback], which passes on whatever Android calls it with,
+ * nulls included); reports touch and hover events to [tracker] first. Only the three methods below are its own:
+ * none of them takes a parameter Kotlin would check.
+ */
 internal class TracewayWindowCallback(
-    val delegate: Window.Callback,
+    delegate: Window.Callback,
     val tracker: TouchTracker,
     window: Window,
     private val state: WindowState,
-) : Window.Callback {
+) : ForwardingWindowCallback(delegate) {
     private val window = WeakReference(window)
 
     @Volatile
@@ -601,65 +596,11 @@ internal class TracewayWindowCallback(
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent?): Boolean = delegate.dispatchKeyEvent(event)
-
-    override fun dispatchKeyShortcutEvent(event: KeyEvent?): Boolean = delegate.dispatchKeyShortcutEvent(event)
-
-    override fun dispatchTrackballEvent(event: MotionEvent?): Boolean = delegate.dispatchTrackballEvent(event)
-
-    override fun dispatchPopulateAccessibilityEvent(event: AccessibilityEvent?): Boolean =
-        delegate.dispatchPopulateAccessibilityEvent(event)
-
-    override fun onCreatePanelView(featureId: Int): View? = delegate.onCreatePanelView(featureId)
-
-    override fun onCreatePanelMenu(featureId: Int, menu: Menu): Boolean = delegate.onCreatePanelMenu(featureId, menu)
-
-    override fun onPreparePanel(featureId: Int, view: View?, menu: Menu): Boolean =
-        delegate.onPreparePanel(featureId, view, menu)
-
-    override fun onMenuOpened(featureId: Int, menu: Menu): Boolean = delegate.onMenuOpened(featureId, menu)
-
-    override fun onMenuItemSelected(featureId: Int, item: MenuItem): Boolean =
-        delegate.onMenuItemSelected(featureId, item)
-
-    override fun onWindowAttributesChanged(attrs: WindowManager.LayoutParams?) = delegate.onWindowAttributesChanged(attrs)
-
-    override fun onContentChanged() = delegate.onContentChanged()
-
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         delegate.onWindowFocusChanged(hasFocus)
         // The focus went to another window, a dialog most likely.
         if (!hasFocus && active) tracker.requestScan(0)
     }
-
-    override fun onAttachedToWindow() = delegate.onAttachedToWindow()
-
-    override fun onDetachedFromWindow() = delegate.onDetachedFromWindow()
-
-    override fun onPanelClosed(featureId: Int, menu: Menu) = delegate.onPanelClosed(featureId, menu)
-
-    override fun onSearchRequested(): Boolean = delegate.onSearchRequested()
-
-    @RequiresApi(23)
-    override fun onSearchRequested(searchEvent: SearchEvent?): Boolean = delegate.onSearchRequested(searchEvent)
-
-    override fun onWindowStartingActionMode(callback: ActionMode.Callback?): ActionMode? =
-        delegate.onWindowStartingActionMode(callback)
-
-    @RequiresApi(23)
-    override fun onWindowStartingActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? =
-        delegate.onWindowStartingActionMode(callback, type)
-
-    override fun onActionModeStarted(mode: ActionMode?) = delegate.onActionModeStarted(mode)
-
-    override fun onActionModeFinished(mode: ActionMode?) = delegate.onActionModeFinished(mode)
-
-    @RequiresApi(24)
-    override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>?, menu: Menu?, deviceId: Int) =
-        delegate.onProvideKeyboardShortcuts(data, menu, deviceId)
-
-    @RequiresApi(26)
-    override fun onPointerCaptureChanged(hasCapture: Boolean) = delegate.onPointerCaptureChanged(hasCapture)
 }
 
 /**

@@ -915,8 +915,11 @@ private class FrameMetricsWatcher(
         }
     }
 
-    override fun onFrameMetricsAvailable(window: Window, metrics: FrameMetrics, dropCountSinceLastInvocation: Int) {
+    // Nullable, whatever the platform's annotations say: FrameMetricsObserver reads its weak reference to the
+    // window twice and checks the first read only, and a null here must not throw on the frame-metrics thread.
+    override fun onFrameMetricsAvailable(window: Window?, metrics: FrameMetrics?, dropCountSinceLastInvocation: Int) {
         try {
+            metrics ?: return
             val cpu = metrics.getMetric(FrameMetrics.UNKNOWN_DELAY_DURATION) +
                 metrics.getMetric(FrameMetrics.INPUT_HANDLING_DURATION) +
                 metrics.getMetric(FrameMetrics.ANIMATION_DURATION) +
