@@ -405,6 +405,31 @@ class ReplayControllerTest {
     }
 
     @Test
+    fun aChangeReadBeforeACutAndKeptAfterItIsStreamedWithTheNextSegment() {
+        val scheduler = ManualScheduler()
+        val rows = RowScreens()
+        val frames = FakeSource().apply { screen = rows.screen(20) }
+        val recorder = WireframeRecorder(150, 5, frames, ManualMainThread(scheduler), scheduler::now)
+        val c = controller(scheduler, segmentMs = 10_000)
+        c.attach(recorder)
+        c.apply(Mode.STREAM, maxAgeMs = 600_000)
+        // The first segment, then a still window: the cut at 20 s uploads nothing.
+        scheduler.advance(20_000)
+        assertTrue(c.drainBlocking(1000))
+        assertEquals(1, segments().size)
+        // The screen changed just before that cut: its frame was read (and stamped) before it, and reaches the ring
+        // after it, from the capture thread.
+        val changed = rows.screen(20) { if (it == 3) "row 3 changed" else "row $it" }
+        recorder.push(com.tracewayapp.traceway.wireframe.WireframeFrame(changed, 400f, 800f, scheduler.now() - 1))
+        // Nothing changes after it: the user reads the new screen.
+        scheduler.advance(10_000)
+        assertTrue(c.drainBlocking(1000))
+        val after = segments()
+        assertEquals("the window the frame arrived in goes up", 2, after.size)
+        assertTrue("with the new screen", after[1]["events"].toString().contains("row 3 changed"))
+    }
+
+    @Test
     fun theSegmentCutWhenStreamingEndsWithStricterMaskingIsNotUploaded() {
         val scheduler = ManualScheduler()
         val frames = FakeSource().apply {

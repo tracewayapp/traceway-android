@@ -446,6 +446,7 @@ internal class WireframeRecorder(
             if (pendingResets > 0 || epoch != this.epoch) return
             val last = frames.lastOrNull()
             if (last != null && last.screen === frame.screen && last.sameSize(frame)) return
+            frame.keptAtMs = maxOf(frame.timestampMs, clock())
             frames.add(frame)
             if (frames.size > maxFrames) frames.removeAt(0)
         }
@@ -522,8 +523,11 @@ internal class WireframeRecorder(
     override fun hasChanges(sinceMs: Long, untilMs: Long): Boolean {
         if (sinceMs >= untilMs) return false
         synchronized(lock) {
-            return frames.any { it.timestampMs >= sinceMs && it.timestampMs < untilMs } ||
-                pointers.any { it.timestampMs >= sinceMs && it.timestampMs < untilMs }
+            // A frame is stamped when it is read and kept a moment later: one read before the window and kept
+            // inside it was not there for the window before, so it is this window's change.
+            return frames.any {
+                (it.timestampMs >= sinceMs && it.timestampMs < untilMs) || (it.keptAtMs >= sinceMs && it.keptAtMs < untilMs)
+            } || pointers.any { it.timestampMs >= sinceMs && it.timestampMs < untilMs }
         }
     }
 
