@@ -2159,6 +2159,7 @@ class TracewayClient private constructor(
         val sdkInt = overrides?.sdkInt ?: android.os.Build.VERSION.SDK_INT
         val sessionsByPid = synchronized(lock) { previousProcessSessions }
         val answered = HashSet<Hang>()
+        var counted = false
         // A run that died of a crash has its issue: from the crash handler, or the native crash below.
         for (exit in unseen) {
             if (exit.reason != ExitReasons.REASON_CRASH && exit.reason != ExitReasons.REASON_CRASH_NATIVE) continue
@@ -2167,7 +2168,10 @@ class TracewayClient private constructor(
         for (exit in exits) {
             guarded("exit reason") {
                 when (exit.reason) {
-                    ExitReasons.REASON_LOW_MEMORY -> if (options.captureMetrics) metrics.oom()
+                    ExitReasons.REASON_LOW_MEMORY -> if (options.captureMetrics) {
+                        metrics.oom()
+                        counted = true
+                    }
                     ExitReasons.REASON_CRASH_NATIVE, ExitReasons.REASON_ANR -> {
                         val hang = if (exit.reason == ExitReasons.REASON_ANR) {
                             hangs.lastOrNull { it.pid == exit.pid && it.startedAtMs <= exit.timestampMs }
@@ -2188,6 +2192,7 @@ class TracewayClient private constructor(
                         emitPreviousRun(attrs, exit.timestampMs, (sessionsByPid[exit.pid.toString()] ?: hang?.sessionId))
                         if (options.captureMetrics) {
                             if (exit.reason == ExitReasons.REASON_ANR) metrics.anr() else metrics.crash()
+                            counted = true
                         }
                     }
                 }
@@ -2201,6 +2206,9 @@ class TracewayClient private constructor(
                 emitPreviousRun(attrs, hang.startedAtMs + hang.blockedMs, hang.sessionId ?: sessionsByPid[hang.pid.toString()])
             }
         }
+        // These exits are marked as seen already: their counts are kept (and sent) now, in the same store, since a
+        // run that dies before its metrics timer (a crash loop) would lose them for good.
+        if (counted) guarded("exit metrics") { metrics.flush(final = true) }
     }
 
     /** The exits newer than the newest one seen before, of any reason; the newest is remembered. None on a first start. */

@@ -994,6 +994,30 @@ class TracewayClientTest {
     }
 
     @Test
+    fun theWayAnEarlierRunEndedIsCountedThoughTheRunThatFoundItDiedBeforeItsMetricsWereSent() {
+        val dir = tmp.newFolder("state")
+        val exits = ArrayList<ExitRecord>()
+        val source = ExitSource { exits.sortedByDescending { it.timestampMs } }
+        start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 4321).shutdown(2000)
+        scheduler.advance(20 * 60_000L)
+        exits.add(ExitRecord(ExitReasons.REASON_ANR, scheduler.nowMs - 20_000, 4321, "shop", "Input dispatching timed out") { java.io.ByteArrayInputStream(fixture("anr_blocked.txt")) })
+        exits.add(ExitRecord(ExitReasons.REASON_LOW_MEMORY, scheduler.nowMs - 10_000, 6000, "shop", null))
+        http.clear()
+        // The run that reads them is killed a second later (a crash loop, a push), long before the metrics timer.
+        start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 9999)
+        scheduler.advance(1000)
+        TracewayClient.killForTest()
+
+        val later = ManualScheduler(nowMs = scheduler.now() + 60_000)
+        val third = start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 10_000, scheduler = later)
+        third.flush(2000)
+        val sums = metricSums()
+        assertEquals("the ANR is counted once: $sums", 1.0, sums["app.anr"])
+        assertEquals(1.0, sums["app.oom"])
+        assertEquals(1.0, sums["app.user.affected|issue=anr"])
+    }
+
+    @Test
     fun sessionEventsReportTheCaptureRateAndTheDroppedCaptures() {
         val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
         val frames = FakeSource()

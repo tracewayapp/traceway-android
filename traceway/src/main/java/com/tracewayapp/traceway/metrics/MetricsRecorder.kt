@@ -152,9 +152,22 @@ internal class MetricsRecorder(
     private var batchRate: Double = control.metrics?.sampleRate ?: 0.0
     private var userDay: UserDay? = null
 
+    /**
+     * The day's user counts that are not in the store yet. They are written there with the payload that carries
+     * them ([upload]): marked as counted any sooner, a process that dies before its next flush (one started for a
+     * push, a crash loop) would lose the count for the day.
+     */
+    private var unsavedUserDay: UserDay? = null
+
     private class UserDay(val day: Long, val seen: List<String>)
 
-    private class Drained(val batch: MetricBatch?, val rate: Double, val dimensions: Map<String, String>)
+    private class Drained(
+        val batch: MetricBatch?,
+        val rate: Double,
+        val dimensions: Map<String, String>,
+        /** The user counts in [batch] to mark as counted once it is kept. */
+        val users: UserDay?,
+    )
 
     init {
         dimensions?.forEach { (k, v) -> setDimension(k, v) }
@@ -198,7 +211,14 @@ internal class MetricsRecorder(
         val reschedule = lock.withLock {
             if (rate != batchRate) {
                 // Switched off means nothing more is sent, including what was measured.
-                if (rate > 0) drained = drainLocked() else aggregator.drain()
+                if (rate > 0) {
+                    drained = drainLocked()
+                } else {
+                    aggregator.drain()
+                    // The user counts went with it: they are counted again when metrics are back.
+                    unsavedUserDay?.let { userDay = null }
+                    unsavedUserDay = null
+                }
                 batchRate = rate
             }
             running
@@ -271,15 +291,21 @@ internal class MetricsRecorder(
             val known = userDay
             if (known != null && known.day == day && known.seen.containsAll(wanted)) return
             var seen: List<String> = emptyList()
-            val record = storage.get(userKey).asJsonObject()
-            val recorded = record?.get("i").asJsonList()
-            if (record != null && record["d"].asLongExact() == day && recorded != null) {
-                seen = recorded.map { "$it" }
+            if (known != null && known.day == day) {
+                // What this run counted today, in the store or not yet.
+                seen = known.seen
+            } else {
+                val record = storage.get(userKey).asJsonObject()
+                val recorded = record?.get("i").asJsonList()
+                if (record != null && record["d"].asLongExact() == day && recorded != null) {
+                    seen = recorded.map { "$it" }
+                }
             }
             val added = wanted.filter { it !in seen }
             seen = seen + added
-            if (added.isNotEmpty()) storage.set(userKey, linkedMapOf("d" to day, "i" to seen))
             userDay = UserDay(day, seen)
+            // Marked as counted in the store when the counts are kept there, not before.
+            if (added.isNotEmpty()) unsavedUserDay = userDay
             for (name in added) {
                 if (name == METRIC_USER) {
                     aggregator.count(METRIC_USER)
@@ -446,7 +472,7 @@ internal class MetricsRecorder(
     }
 
     private fun drainLocked(): Drained =
-        Drained(aggregator.drain(), batchRate, LinkedHashMap(customDimensions))
+        Drained(aggregator.drain(), batchRate, LinkedHashMap(customDimensions), unsavedUserDay.also { unsavedUserDay = null })
 
     private fun upload(drained: Drained, final: Boolean) {
         val batch = drained.batch ?: return
@@ -456,6 +482,9 @@ internal class MetricsRecorder(
         } catch (_: Throwable) {
             emptyMap()
         }
+        // With the payload that carries them, which sendBatch keeps in the same store before it is sent: neither
+        // outlives the process without the other.
+        drained.users?.let { store().set(userKey, linkedMapOf("d" to it.day, "i" to it.seen)) }
         sendBatch(batch, drained, all, final)
     }
 
