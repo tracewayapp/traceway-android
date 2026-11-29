@@ -317,16 +317,16 @@ async function plan(o) {
   // the campaign's order) and this job keeps its own scenario's runs, so the jobs together play the plan of one seed.
   const all = list(o['plan-scenarios'] || o.scenarios || o.scenario);
   for (const sc of scenarios) if (!all.includes(sc)) throw new Error(`scenario ${sc} is not in --plan-scenarios ${all.join(',')}`);
-  const runs = makePlan({ scenarios: all, variants: list(o.variants, ['off', 'off2', 'core', 'stream-img']), reps: Number(o.reps || 5), seed, warmup: o.warmup === '0' ? 0 : 1, evidence, extraVariants, warmupVariants: list(o['warmup-variants']) })
+  const runs = makePlan({ scenarios: all, variants: list(o.variants, ['off', 'off2', 'core', 'stream-img']), reps: Number(o.reps || 5), seed, warmup: o.warmup === '0' ? 0 : 1, evidence, extraVariants, warmupVariants: list(o['warmup-variants']), fixedOrder: !!o['fixed-order'] })
     .filter((r) => scenarios.includes(r.scenario));
   const out = resolve(o.out);
   mkdirSync(join(out, 'results', PLATFORM), { recursive: true });
   writeFileSync(join(out, 'results', PLATFORM, `plan-${scenarios.join('+')}-${seed}.json`), JSON.stringify({ seed, planScenarios: all, extraVariants, scenarios, runs }, null, 2));
   const results = [];
   for (const r of runs) {
-    // A run that fails is kept and repeated once (03-MEASUREMENT.md §5.3).
+    // A run that fails is kept and repeated once (03-MEASUREMENT.md §5.3); --no-repeat keeps a quick run to its length.
     let res = await runOne(r, o, ctx);
-    if (!res.ok && !r.warmup) {
+    if (!res.ok && !r.warmup && !o['no-repeat']) {
       log('  repeating once', r.runId);
       res = await runOne({ ...r, runId: `${r.runId}r` }, o, ctx);
       res.retry = true;
