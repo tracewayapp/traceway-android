@@ -16,6 +16,11 @@ import io.opentelemetry.sdk.common.CompletableResultCode
  *   uploads a clip only when a trigger or capture flushes it.
  * - `STREAM` (a capture or trigger that asks for replay, or a rule)
  *   uploads the session as consecutive segments, one every [segmentMs].
+ *   A window in which nothing was recorded (the screen sat still and
+ *   nothing touched it) uploads nothing, as the browser SDK sends nothing
+ *   for an idle page; the first segment of a stream always goes, so the
+ *   replay has the screen the stream started on. Every segment starts
+ *   with a full snapshot, so the one after a gap plays on its own.
  *
  * When masking or the image policy becomes stricter, what was recorded
  * before is dropped, as the browser SDK does: the frames held, the clips
@@ -57,6 +62,9 @@ internal class ReplayController(
 
     /** The end of the last frames uploaded as part of the current session. */
     private var sessionCursor: Long? = null
+
+    /** A segment of the stream was cut since it started: from then on only windows with changes are uploaded. */
+    private var streamed = false
 
     private val encodeLock = Object()
     private var encoding = 0
@@ -108,7 +116,10 @@ internal class ReplayController(
             val cursor = sessionCursor
             // Right after a lookback flush (a capture), streaming continues
             // where the flushed clip ended; otherwise it starts now.
-            if (cursor == null || now - cursor > 1000) sessionCursor = now
+            if (cursor == null || now - cursor > 1000) {
+                sessionCursor = now
+                streamed = false
+            }
         }
         sync()
     }
@@ -121,6 +132,7 @@ internal class ReplayController(
             source?.clearBuffer()
             transport.discard()
             sessionCursor = null
+            streamed = false
             return
         }
         if (source == null) return
@@ -199,7 +211,11 @@ internal class ReplayController(
             index = if (session == null) null else nextSegmentIndex(),
             sync = sync,
         )
-        if (session != null) sessionCursor = until
+        if (session != null) {
+            sessionCursor = until
+            // A stream that starts right after continues this clip.
+            streamed = true
+        }
         return true
     }
 
@@ -219,6 +235,10 @@ internal class ReplayController(
         val since = sessionCursor ?: (until - segmentMs)
         sessionCursor = until
         if (since >= until || !source.hasFrames(since, until)) return
+        // A still screen: the frame showing is the one the last segment ended on, and uploading it again every
+        // window would send the same full snapshot (pictures included) for as long as the session lasts.
+        if (streamed && !source.hasChanges(since, until)) return
+        streamed = true
         encode(since, until, session = id, index = nextSegmentIndex())
     }
 
@@ -302,10 +322,12 @@ internal class ReplayController(
     fun onSessionEnd(endedSessionId: String) {
         cutSegment(session = endedSessionId)
         sessionCursor = null
+        streamed = false
     }
 
     fun onSessionStart() {
         sessionCursor = if (mode == Mode.STREAM) scheduler.now() else null
+        streamed = false
     }
 
     /** The app went to the background and may be killed there: a streaming session uploads what it has. */

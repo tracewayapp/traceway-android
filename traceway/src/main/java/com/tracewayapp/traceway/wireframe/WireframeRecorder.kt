@@ -501,6 +501,14 @@ internal class WireframeRecorder(
         }
     }
 
+    override fun hasChanges(sinceMs: Long, untilMs: Long): Boolean {
+        if (sinceMs >= untilMs) return false
+        synchronized(lock) {
+            return frames.any { it.timestampMs >= sinceMs && it.timestampMs < untilMs } ||
+                pointers.any { it.timestampMs >= sinceMs && it.timestampMs < untilMs }
+        }
+    }
+
     override fun captureRecording(clipId: String, sinceMs: Long?, untilMs: Long?): SessionRecordingPayload? {
         val frames: List<WireframeFrame>
         val pointers: List<WireframePointer>

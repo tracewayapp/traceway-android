@@ -32,6 +32,13 @@ internal interface ReplaySource {
     fun hasFrames(sinceMs: Long? = null, untilMs: Long? = null): Boolean
 
     /**
+     * Whether anything was recorded at or after [sinceMs] and before [untilMs]: a frame (the screen changed, or
+     * the app left) or a touch. False for a window the screen sat still in, which [hasFrames] is not: the frame
+     * showing when the window starts counts there. A streamed segment is uploaded only for a window with changes.
+     */
+    fun hasChanges(sinceMs: Long, untilMs: Long): Boolean = hasFrames(sinceMs, untilMs)
+
+    /**
      * Makes one clip of what was on screen at or after [sinceMs] and before
      * [untilMs], or null when nothing was. The frames are chosen when this
      * is called; assembling may take a few milliseconds, so call it off the
