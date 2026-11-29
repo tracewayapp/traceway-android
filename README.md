@@ -515,6 +515,51 @@ Box(Modifier.tracewayMask(TracewayMaskMode.blank())) { ... }
 
 When the settings become stricter during a session (`replay.maskAllInputs` back to `true`, or `replay.images` from `always` to `wifi` or `off`, or from `wifi` to `off`), what was recorded under the looser setting does not go up any more: the frames held on the device are dropped, and so are the clips being assembled and the clips not uploaded yet, the ones a crash spooled to disk included. The screen is captured again at once, as the new setting shows it. A setting that becomes looser drops nothing. The browser, Flutter and iOS SDKs do the same.
 
+### Replay on its own
+
+`TracewayReplay` is the session replay of this SDK without the rest of it, for an SDK that brings its own telemetry: the Traceway React Native SDK sends its records from JavaScript and takes its replay from here. It starts the wireframe recorder and the upload of its clips, and nothing else: no OpenTelemetry providers, no remote settings, no crash or ANR handlers, no metrics, no sessions. The caller decides all of that and tells the engine.
+
+```kotlin
+TracewayReplay.start(application, TracewayReplayOptions(token = "YOUR_TOKEN"))
+
+TracewayReplay.setSession(sessionId)                       // null: the session ended
+TracewayReplay.apply("buffer", 600_000, true, true, "wifi") // mode, maxAgeMs, sessionSampled, maskAllInputs, images
+TracewayReplay.setScreenName("/checkout")
+TracewayReplay.flush(30_000, exceptionId)                  // the last 30 s, as the exception's clip
+TracewayReplay.stop()
+```
+
+| Call | What it does |
+|------|--------------|
+| `start(application, options)` | Starts the recorder; replay stays off until `apply`. `TracewayReplayOptions` has `token`, `baseUrl` (a self-hosted server; clips go to `<baseUrl>/api/recordings`), `fps` (5), `maxBufferFrames` (150), `debug` and `persistToDisk` (`true`). Returns `false` without a token, with an invalid `baseUrl`, or while a client started with `Traceway.init` records the screen. |
+| `setSession(sessionId)` | The session recorded from now on. When the id changes, a streaming session's last seconds go up as its last segment and the next session's segments count from 0. The count goes on when the same id is set again after a restart of the app. |
+| `apply(mode, maxAgeMs, sessionSampled, maskAllInputs, images)` | `mode` is `"off"`, `"buffer"` (frames stay on the device until a `flush`) or `"stream"` (the session goes up as segments of at most 10 s); `images` is `"off"`, `"wifi"` or `"always"`. An unknown value is `"off"`. A stricter `maskAllInputs` or `images` drops what was recorded before, as above. |
+| `flush(lookbackMs, exceptionId, sync)` | Uploads the last `lookbackMs` as a clip: the exception's when `exceptionId` is given, else part of the session. With `sync = true` the clip is assembled on the calling thread and on disk before the call returns, for a process about to die; the next start sends it. |
+| `setScreenName(name)` | The `href` of the frames recorded from now on. |
+| `stats()` | The session's counters as a full client reports them on session events: `traceway.collection.*`, `traceway.replay.image_bytes`, `traceway.replay.failed_segments`, `traceway.replay.capture_rate`, `traceway.replay.dropped_captures`. |
+| `drain(timeoutMs)` | Waits until the clips being assembled were sent or given up. Not for the main thread. |
+| `stop()` | Removes every hook. A streaming session's last seconds are still uploaded; what cannot be sent is kept for the next start. |
+| `deviceAttributes(context)` | The device and OS resource attributes of this SDK (`os.name`, `device.model.identifier`, ...). |
+| `tapListener` | Called on the main thread for every tap, with what a full client records for one: position in dp, selector, type, id, text and label (no text or label inside a mask). |
+
+Every call is a no-op before `start` and after `stop`, may come from any thread, and never throws into the app. The engine keeps its state (the session's segment count, the clips a dying process could not send) under `no_backup/traceway_replay`, one directory per token and server.
+
+Do not combine it with `TracewayOptions(screenCapture = true)`: that client records the screen already, and two recorders would read the screen twice on the main thread and upload it twice. `start` returns `false` then. A client started with `screenCapture = false` and `TracewayReplay` can run side by side.
+
+### Views of another toolkit
+
+A UI toolkit that renders into Android views through classes of its own (React Native: its backgrounds are one drawable class, its images Fresco's, its bold a span of its own) hides from the recorder what those views show. `TracewayReplay.viewDescriber` takes a `TracewayViewDescriber` that tells it:
+
+| Method | What it answers |
+|--------|-----------------|
+| `textLayout(view)` | The `android.text.Layout` a view that is not a `TextView` draws itself, and where in the view. |
+| `bitmap(imageView, bounds)` | The bitmap an image view shows when its drawable is not a `BitmapDrawable`, and (in `bounds`) where the whole bitmap lands in the view. |
+| `box(view)` | What the view paints behind its content, in place of its background drawable: fill color, corner radii, border widths and colors, and whether it clips its content (`overflow: hidden`). |
+| `spanStyle(span)` | The font weight and slant of a text span that is not one of Android's. |
+| `mask(view)` | The mask a view carries by a marker of the toolkit's own (React Native's `nativeID`): blur or blank, over the view and everything in it, in recordings and tap records. |
+
+The describer is asked on the main thread while a frame is captured. A null answer leaves the view to the recorder's own rules, and a method that throws loses that one detail. Described content is recorded under the same rules as the rest: text under a mask becomes `*`, a bitmap is a placeholder under a mask or when the image policy does not allow pictures, and it counts against the same image budgets. There is one describer per process; the recorder of a client started with `Traceway.init` uses it too. Without one, the recording is what it was. `@tracewayapp/react-native` installs its own.
+
 ## Network requests
 
 ```kotlin

@@ -5,6 +5,19 @@ pluginManagement {
         mavenCentral()
         gradlePluginPortal()
     }
+    // Included in an app's build (a composite build: an app that builds the SDK from this checkout, as
+    // @tracewayapp/react-native's android/README.md describes), the SDK is built with the app's Android
+    // Gradle plugin: AGP refuses two versions of itself in one build. The app's build names its version.
+    val hostAgp = System.getProperty("traceway.agpVersion") ?: System.getenv("TRACEWAY_AGP_VERSION")
+    if (!hostAgp.isNullOrBlank()) {
+        resolutionStrategy {
+            eachPlugin {
+                if (requested.id.id == "com.android.library" || requested.id.id == "com.android.application") {
+                    useVersion(hostAgp.trim())
+                }
+            }
+        }
+    }
 }
 
 dependencyResolutionManagement {

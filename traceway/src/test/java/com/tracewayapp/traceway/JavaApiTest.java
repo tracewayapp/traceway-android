@@ -1,9 +1,15 @@
 package com.tracewayapp.traceway;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import android.graphics.Bitmap;
+import android.graphics.RectF;
+import android.view.View;
+import android.widget.ImageView;
 import java.util.Collections;
 import java.util.regex.Pattern;
 import org.junit.Test;
@@ -47,5 +53,55 @@ public class JavaApiTest {
             Traceway.log("inside");
         }
         checkout.end();
+    }
+
+    @Test
+    public void replayOnItsOwnIsCalledFromJava() {
+        // Not started: no application, and Java nulls where Kotlin has defaults.
+        assertFalse(TracewayReplay.start(null, new TracewayReplayOptions("YOUR_TOKEN")));
+        assertFalse(TracewayReplay.start(null, new TracewayReplayOptions(null, "https://traceway.test", 5, 150, false, true)));
+        assertFalse(TracewayReplay.isRunning());
+        TracewayReplay.setSession(null);
+        TracewayReplay.apply("stream", 600_000L, true, true, "wifi");
+        TracewayReplay.setScreenName(null);
+        assertFalse(TracewayReplay.flush(30_000L, null));
+        assertFalse(TracewayReplay.flush(30_000L, "exception-id", true));
+        assertTrue(TracewayReplay.stats().isEmpty());
+        assertTrue(TracewayReplay.deviceAttributes(null).isEmpty());
+
+        TracewayReplay.setTapListener(tap -> assertNull(tap.getSelector()));
+        TracewayReplay.setTapListener(null);
+        TracewayViewDescriber describer = new TracewayViewDescriber() {
+            @Override
+            public TracewayTextLayout textLayout(View view) {
+                return null;
+            }
+
+            @Override
+            public Bitmap bitmap(ImageView view, RectF bounds) {
+                return null;
+            }
+
+            @Override
+            public TracewayBoxStyle box(View view) {
+                return new TracewayBoxStyle(0xFFFFFFFF, null, new float[] {1f, 1f, 1f, 1f}, new int[] {0, 0, 0, 0}, true);
+            }
+
+            @Override
+            public TracewaySpanStyle spanStyle(Object span) {
+                return new TracewaySpanStyle(700, Boolean.TRUE);
+            }
+
+            @Override
+            public TracewayMaskMode mask(View view) {
+                return TracewayMaskMode.blur();
+            }
+        };
+        TracewayReplay.setViewDescriber(describer);
+        assertSame(describer, TracewayReplay.getViewDescriber());
+        TracewayReplay.setViewDescriber(null);
+        assertEquals(0, new TracewayBoxStyle().getFillColor());
+        assertNull(new TracewaySpanStyle().getItalic());
+        TracewayReplay.stop();
     }
 }

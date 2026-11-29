@@ -47,14 +47,19 @@ internal object TracewayMasks {
         view.setTag(R.id.traceway_mask, mode)
     }
 
-    /** The mask set on this view itself, not its ancestors. */
+    /**
+     * The mask set on this view itself, not its ancestors: with
+     * [tracewayMask], by its tag, or as the app's [TracewayViewDescriber]
+     * reads another toolkit's marker.
+     */
     fun own(view: View): TracewayMaskMode? {
         (view.getTag(R.id.traceway_mask) as? TracewayMaskMode)?.let { return it }
-        return when (view.tag) {
-            TAG_BLUR -> TracewayMaskMode.Blur
-            TAG_BLANK -> TracewayMaskMode.blank()
-            else -> null
+        when (view.tag) {
+            TAG_BLUR -> return TracewayMaskMode.Blur
+            TAG_BLANK -> return TracewayMaskMode.blank()
         }
+        val describer = TracewayViewDescribers.current ?: return null
+        return guarded<TracewayMaskMode?>("describer mask", null) { describer.mask(view) }
     }
 
     /** The mask of [view] or its nearest masked ancestor. */

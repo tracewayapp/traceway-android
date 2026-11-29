@@ -552,7 +552,7 @@ class TracewayClient private constructor(
     val debug: Boolean get() = options.debug
 
     /** Whether the screen is recorded: screen capture is on and there is a Traceway to upload it to. */
-    private val recordsScreen: Boolean get() = options.screenCapture && !standalone
+    internal val recordsScreen: Boolean get() = options.screenCapture && !standalone
 
     private val remoteConfig: Boolean get() = options.remoteConfig && !standalone
 
