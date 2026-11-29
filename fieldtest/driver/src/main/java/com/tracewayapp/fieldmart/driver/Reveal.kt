@@ -7,6 +7,7 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import com.tracewayapp.fieldmart.core.resourcePattern
@@ -63,7 +64,13 @@ class Reveal(
         val cid = containerOf(id)
         while (SystemClock.uptimeMillis() < deadlineMs) {
             val vb = finder.bounds(id)
-            val cb: Rect? = if (cid != null) finder.bounds(cid) else largestScrollable()?.visibleBounds
+            // A UiObject2 read while the screen changes goes stale (a screen sliding in): look again, to the deadline.
+            val cb: Rect? = try {
+                if (cid != null) finder.bounds(cid) else largestScrollable()?.visibleBounds
+            } catch (_: StaleObjectException) {
+                lookAgain(id)
+                continue
+            }
             if (cid != null && cb == null) {
                 if (depth > 2) throw IllegalStateException("container $cid of $id not on screen")
                 reveal(cid, depth + 1, deadlineMs)
@@ -100,7 +107,12 @@ class Reveal(
             val area = Rect(cb)
             if (ime != null && ime.top < area.bottom) area.bottom = ime.top
             val horizontal = isHorizontal(cb)
-            val h = hint(id)
+            val h = try {
+                hint(id)
+            } catch (_: StaleObjectException) {
+                lookAgain(id)
+                continue
+            }
             // The numbered hint gives the direction, unless the list stopped moving that way (then the other way).
             val forward = if (h != null) (h > 0) != backwards else !backwards
             val size = if (horizontal) area.width() else area.height()
@@ -108,7 +120,12 @@ class Reveal(
             // a numbered element far from the ones on screen; otherwise held drags, which stop where the finger
             // stops, so nothing passes by unseen (a few rows away, a quick drag flew past the row and back again).
             val quick = h != null && abs(h) > QUICK_MIN_ROWS && size > 400 * density
-            val sig = cid?.let { signature(it) } ?: ""
+            val sig = try {
+                cid?.let { signature(it) } ?: ""
+            } catch (_: StaleObjectException) {
+                lookAgain(id)
+                continue
+            }
             if (sig == lastSignature) {
                 still++
                 if (still >= 2) {
@@ -166,12 +183,23 @@ class Reveal(
         }
     }
 
-    /** Where the container's content is: the ids and positions of what it shows (a form's one child never moves). */
+    /**
+     * Where the container's content is: the ids and positions of what it shows (a form's one child never moves). A
+     * stale read is thrown, not taken as "nothing moved", which would count towards the list having stopped.
+     */
     private fun signature(cid: String): String = try {
         device.findObject(selector(cid))?.findObjects(By.res(Pattern.compile(".+")))?.take(8)
             ?.joinToString("|") { "${it.resourceName}@${it.visibleBounds.top},${it.visibleBounds.left}" } ?: ""
+    } catch (e: StaleObjectException) {
+        throw e
     } catch (_: Throwable) {
         ""
+    }
+
+    /** The screen changed while it was read: a moment for it to settle, then the reveal reads it again. */
+    private fun lookAgain(id: String) {
+        log("reveal $id: the screen changed while it was read; looking again")
+        SystemClock.sleep(STALE_RETRY_MS)
     }
 
     private fun drag(id: String, area: Rect, horizontal: Boolean, delta: Float, ms: Long, hold: Long) {
@@ -211,6 +239,9 @@ class Reveal(
     companion object {
         /** Rows beyond the visible ones from which a reveal uses quick drags (a screen holds about 8–12 rows). */
         private const val QUICK_MIN_ROWS = 12
+
+        /** The pause before a reveal reads a screen again that changed while it was read. */
+        private const val STALE_RETRY_MS = 100L
 
         /** Checkout elements in dialogs, sheets and popups, not in the form. */
         private val OVERLAY = Regex("^fm-checkout-(terms-agree|terms-text|menu-item-\\d+|edit-plus-\\d+|edit-done|promo-option-\\d+|success|form)$")
