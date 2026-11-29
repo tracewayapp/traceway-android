@@ -24,10 +24,16 @@ internal object ProcessName {
         }
     }
 
-    /** Whether this is the app's main process, the one named after its package; true when that cannot be told. */
+    /**
+     * Whether this is the app's main process: the one its manifest names for the application
+     * (`ApplicationInfo.processName`), which is the package name unless `<application android:process>` says
+     * otherwise. True when that cannot be told.
+     */
     fun isMain(app: Context): Boolean {
         val name = of(app) ?: return true
-        return name == guarded("packageName", name) { app.packageName }
+        val main = guarded<String?>("main process", null) { app.applicationInfo?.processName }
+            ?: guarded("packageName", name) { app.packageName }
+        return name == main
     }
 
     /**

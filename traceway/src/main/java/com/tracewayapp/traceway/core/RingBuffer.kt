@@ -18,7 +18,8 @@ internal class RingBuffer<T>(
     private var maxAgeMs: Long,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private var entries = ArrayList<BufferEntry<T>>()
+    /** Oldest first. A deque: the oldest entries leave from its head without the rest being copied. */
+    private var entries = ArrayDeque<BufferEntry<T>>()
     var totalBytes: Long = 0
         private set
     var evictedCount: Int = 0
@@ -45,7 +46,7 @@ internal class RingBuffer<T>(
     fun take(sinceMs: Long, signals: Set<String>?, untilMs: Long? = null): List<BufferEntry<T>> {
         trim()
         val taken = ArrayList<BufferEntry<T>>()
-        val kept = ArrayList<BufferEntry<T>>()
+        val kept = ArrayDeque<BufferEntry<T>>()
         for (entry in entries) {
             if (entry.timeMs >= sinceMs &&
                 (untilMs == null || entry.timeMs <= untilMs) &&
@@ -67,7 +68,7 @@ internal class RingBuffer<T>(
     }
 
     fun retain(keep: (BufferEntry<T>) -> Boolean) {
-        val kept = ArrayList<BufferEntry<T>>()
+        val kept = ArrayDeque<BufferEntry<T>>()
         var bytes = 0L
         for (entry in entries) {
             if (keep(entry)) {
@@ -80,22 +81,17 @@ internal class RingBuffer<T>(
     }
 
     fun clear() {
-        entries = ArrayList()
+        entries = ArrayDeque()
         totalBytes = 0
     }
 
     private fun trim() {
         val cutoff = now() - maxAgeMs
-        var drop = 0
-        var bytes = totalBytes
-        while (drop < entries.size && (bytes > maxBytes || entries[drop].timeMs < cutoff)) {
-            bytes -= entries[drop].bytes
-            drop++
-        }
-        if (drop > 0) {
-            entries = ArrayList(entries.subList(drop, entries.size))
-            totalBytes = bytes
-            evictedCount += drop
+        // A full buffer evicts on nearly every push, on the caller's thread: each eviction takes the head off,
+        // whatever the buffer holds (copying the rest took 0.2 ms a push at the 64 MiB a dashboard may set).
+        while (entries.isNotEmpty() && (totalBytes > maxBytes || entries.first().timeMs < cutoff)) {
+            totalBytes -= entries.removeFirst().bytes
+            evictedCount++
         }
     }
 }

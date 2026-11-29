@@ -165,7 +165,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     private var describer: TracewayViewDescriber? = null
     private val describedBounds = RectF()
 
-    /** Views walked by the last capture, for the debug log. */
+    /** Views and Compose nodes walked by the last capture, for the debug log. */
     var lastViewCount = 0
         private set
 
@@ -179,6 +179,17 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         private set
 
     private var views = 0
+
+    /**
+     * Counts one more view or Compose semantics node of this capture; false once it has walked [MAX_VIEWS], and
+     * then the caller leaves the node (and what is under it) out. This is what bounds one main-thread read: the
+     * frame is still made, of what was walked until then.
+     */
+    fun countNode(): Boolean {
+        if (views >= MAX_VIEWS) return false
+        views++
+        return true
+    }
 
     /** How deep the walk is in the view tree now. */
     private var depth = 0
@@ -449,9 +460,11 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     }
 
     fun textNode(rec: Rec, role: Int, text: CharSequence): VNode {
+        // A text node holds at most MAX_TEXT_CHARS: a console's whole log is not kept once per frame of the ring.
+        val shown = if (text.length > MAX_TEXT_CHARS) text.subSequence(0, MAX_TEXT_CHARS) else text
         val prev = prev(rec, role)
-        if (prev != null && prev.isText && contentEquals(prev.text, text)) return prev
-        val node = VNode.text(id(rec, role), text.toString())
+        if (prev != null && prev.isText && contentEquals(prev.text, shown)) return prev
+        val node = VNode.text(id(rec, role), shown.toString())
         keep(rec, role, node)
         return node
     }
@@ -486,8 +499,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         if (w <= 0 || h <= 0) return
         // A screen of thousands of views, or one nested deeper than any layout needs, is cut short
         // rather than costing the frame.
-        if (views >= MAX_VIEWS) return
-        views++
+        if (!countNode()) return
         val plain = v.scaleX == 1f && v.scaleY == 1f && v.rotation == 0f &&
             v.rotationX == 0f && v.rotationY == 0f
         var left = px + v.left
@@ -911,6 +923,8 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             // A cut text is padded with zero-width fillers where the cut is.
             if (ellipsized) shown = withoutFillers(shown)
         }
+        // Cut before it is masked or split into runs, so that a very long text costs the read no more than this.
+        if (shown.length > MAX_TEXT_CHARS) shown = shown.subSequence(0, MAX_TEXT_CHARS)
         // The text first: its nodes are children of the box.
         val kids = lists.acquire()
         try {
@@ -2144,8 +2158,18 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         /** Where along its radius (a share of the view's side) a progress ring is looked for. */
         private val RING_RADII = floatArrayOf(0.46f, 0.42f, 0.38f, 0.34f)
 
-        /** Views a capture walks at most (the iOS SDK's node budget); the rest of the screen is left out. */
-        private const val MAX_VIEWS = 3000
+        /**
+         * Views and Compose semantics nodes a capture walks at most (the iOS SDK's node budget); the rest of the
+         * screen is left out.
+         */
+        const val MAX_VIEWS = 3000
+
+        /**
+         * Characters one text node holds at most; a longer text is cut there. More than a screen shows (a tablet
+         * full of small print is under 20,000 characters), and it bounds what a view whose long text changes with
+         * every capture (a log console) costs: the read, and the frames of the ring, which each hold their own copy.
+         */
+        const val MAX_TEXT_CHARS = 20_000
 
         /** How deep a capture walks into the view tree (the iOS SDK's depth limit). */
         private const val MAX_DEPTH = 128

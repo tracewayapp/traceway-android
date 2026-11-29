@@ -280,6 +280,83 @@ class CapturePacerTest {
     }
 
     @Test
+    fun aReadLongerThanTheBankIsPaidBackBeforeTheNextCapture() {
+        val pacer = CapturePacer()
+        // One read of 300 ms is three seconds' worth of the bank.
+        pacer.captured(0, mainNanos = 300_000_000, totalNanos = 300_000_000)
+        assertEquals(CapturePacer.Tick.BANK, pacer.tick(999, dirty = true, busy = false))
+        assertEquals("still owed after a second", CapturePacer.Tick.BANK, pacer.tick(1000, dirty = true, busy = false))
+        assertEquals(CapturePacer.Tick.BANK, pacer.tick(2999, dirty = true, busy = false))
+        assertEquals("paid back", CapturePacer.Tick.CAPTURE, pacer.tick(3000, dirty = true, busy = false))
+        // A read within the bank counts for a second, as before.
+        val small = CapturePacer()
+        small.captured(0, mainNanos = 100_000_000, totalNanos = 100_000_000)
+        assertEquals(CapturePacer.Tick.BANK, small.tick(999, dirty = true, busy = false))
+        assertEquals(CapturePacer.Tick.CAPTURE, small.tick(1000, dirty = true, busy = false))
+    }
+
+    /** A screen whose every read takes [readMs] of main-thread time. */
+    private inner class HeavyScreen(private val readMs: Long) : WireframeFrameSource by FakeSource() {
+        var onDraw: (() -> Unit)? = null
+        val reads = ArrayList<Long>()
+        override fun observe(onDraw: () -> Unit) {
+            this.onDraw = onDraw
+        }
+
+        override fun stopObserving() {
+            onDraw = null
+        }
+
+        override fun capture(timestampMs: Long, href: String?): WireframeFrame {
+            reads.add(scheduler.now())
+            scheduler.nowMs += readMs
+            return WireframeFrame(rows.screen(reads.size % 9), 400f, 800f, timestampMs, href)
+        }
+    }
+
+    @Test
+    fun slowReadsStayWithinTheBankOverTime() {
+        for (readMs in listOf(300L, 150L)) {
+            val screen = HeavyScreen(readMs)
+            val recorder = WireframeRecorder(500, 5, screen, ManualMainThread(scheduler), scheduler::now)
+            recorder.start()
+            scheduler.runDue()
+            val start = scheduler.now()
+            // The screen redraws every 16 ms for 30 s.
+            while (scheduler.now() < start + 30_000) {
+                screen.onDraw?.invoke()
+                scheduler.advance(16)
+            }
+            val reads = screen.reads.filter { it >= start }
+            val used = reads.size * readMs
+            assertTrue("$used ms of main-thread reads in 30 s (reads of $readMs ms)", used <= 30 * 100 + readMs)
+            recorder.stop()
+            scheduler.runDue()
+        }
+    }
+
+    @Test
+    fun aClockSetBackDoesNotStopTheCaptures() {
+        // The device's wall clock, which stamps the frames, and the time captures are paced on.
+        var wallOffset = 0L
+        val screen = Screen()
+        val recorder = WireframeRecorder(
+            500, 5, screen, ManualMainThread(scheduler), { scheduler.now() + wallOffset },
+            nanos = { scheduler.now() * 1_000_000L },
+        )
+        recorder.start()
+        scheduler.runDue()
+        screen.drawFor(1000)
+        val before = screen.reads.size
+        assertTrue("$before captures in the first second", before >= 4)
+        // A time sync (or the user) sets the clock back an hour.
+        wallOffset = -3_600_000L
+        screen.drawFor(3000)
+        val after = screen.reads.size - before
+        assertTrue("$after captures in the 3 s after the clock went back", after >= 10)
+    }
+
+    @Test
     fun theSessionReportsItsMedianRateAndDrops() {
         val pacer = CapturePacer()
         // Three seconds of change at 5, 5 and 2 captures (a tick dropped in the last); quiet seconds are not counted.

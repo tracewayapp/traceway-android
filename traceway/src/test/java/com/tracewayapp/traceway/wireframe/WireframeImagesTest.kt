@@ -419,6 +419,33 @@ class WireframeImagesTest {
     }
 
     @Test
+    fun aFramesCopiesStopOnceTheyTookHalfAFrame() {
+        // A clock that moves 3 ms each time it is read: a copy, timed with two reads, takes 3 ms (a hardware
+        // bitmap's copy is a GPU readback, as slow as the device makes it).
+        var now = 0L
+        val images = WireframeImages(onReady = {}, encoder = Executor { }, nanos = { now.also { now += 3_000_000L } }).apply {
+            policy = TracewayImagePolicy.ALWAYS
+            beginCapture()
+        }
+        val bitmaps = List(8) { photo(60, 40) }
+        for (b in bitmaps) images.lookup(b, 60f, 40f)
+        assertEquals("three copies of 3 ms pass the 8 ms a frame's copies may take: the rest wait", 3, images.all.size)
+        images.beginCapture()
+        for (b in bitmaps) images.lookup(b, 60f, 40f)
+        assertEquals("the next frame copies the next ones", 6, images.all.size)
+        images.beginCapture()
+        for (b in bitmaps) images.lookup(b, 60f, 40f)
+        assertEquals(8, images.all.size)
+        // Fast copies are bounded by their number alone, as before.
+        val fast = WireframeImages(onReady = {}, encoder = Executor { }, nanos = { 0L }).apply {
+            policy = TracewayImagePolicy.ALWAYS
+            beginCapture()
+        }
+        for (b in List(12) { photo(60, 40) }) fast.lookup(b, 60f, 40f)
+        assertEquals(WireframeImages.MAX_COPIES_PER_FRAME, fast.all.size)
+    }
+
+    @Test
     fun pastTheCapPicturesNotShownForAWhileMakeRoom() {
         val images = WireframeImages(onReady = {}, maxImages = 2, encoder = Executor { it.run() }).apply {
             policy = TracewayImagePolicy.ALWAYS

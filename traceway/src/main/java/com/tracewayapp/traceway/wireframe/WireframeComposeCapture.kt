@@ -139,7 +139,8 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
      * lightest text in it is (0 black to 1 white), or -1 without text.
      */
     private fun walk(n: SemanticsNode, state: State, out: ArrayList<VNode>, ox: Float, oy: Float, mask: Int, depth: Int): Float {
-        if (depth > MAX_DEPTH) return -1f
+        // Counted with the views: one read walks at most WireframeCapture.MAX_VIEWS views and nodes in all.
+        if (depth > MAX_DEPTH || !c.countNode()) return -1f
         val bounds = n.boundsInRoot
         if (bounds.width <= 0f || bounds.height <= 0f) return -1f
         val config = n.config

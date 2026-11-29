@@ -11,8 +11,13 @@ import kotlin.math.min
  * - only when the screen changed (the caller says whether it is dirty);
  * - never two at once: a tick that comes while a capture runs is dropped,
  *   not queued;
- * - the main-thread reads may use [bankMs] in any rolling second: when that
- *   is spent, ticks are dropped until it refills;
+ * - the main-thread reads have a bank of [bankMs] a second: a capture
+ *   starts only while the reads of the last second add up to less, and
+ *   ticks are dropped until then. A read that alone took longer than the
+ *   bank is carried: it counts until it is paid back at the bank's rate
+ *   (300 ms of reading holds captures off for 3 s), so slow reads average
+ *   out at the bank too. A read is never cut short by the clock; what
+ *   bounds one read is the size of the screen (the capture's node cap);
  * - what drives the backoff is the bank and "still processing when the next
  *   tick comes": a tick dropped for either, or a capture slower in all than
  *   the interval, doubles the interval, down to one capture a second
@@ -24,7 +29,8 @@ import kotlin.math.min
  *
  * It also keeps what the session reports: the median captures per second
  * (over the seconds the screen was changing) and the ticks dropped. All
- * times come from the caller, so a test runs it on a fake clock.
+ * times come from the caller, so a test runs it on a fake clock; the
+ * recorder gives it a clock that only goes forward, not the wall clock.
  * Thread-safe.
  */
 internal class CapturePacer(
@@ -64,8 +70,8 @@ internal class CapturePacer(
     private var mainNanosSum = 0L
     private var totalNanosSum = 0L
 
-    /** The main-thread reads of the last second: their start (ms) and their time (ns), oldest first. */
-    private val readStarts = ArrayDeque<Long>()
+    /** The main-thread reads that still count against the bank: until when (ms) and their time (ns). */
+    private val readEnds = ArrayDeque<Long>()
     private val readNanos = ArrayDeque<Long>()
 
     /** How many seconds had each number of captures (index), over the seconds with a change. */
@@ -101,8 +107,10 @@ internal class CapturePacer(
         captures++
         mainNanosSum += max(0L, mainNanos)
         totalNanosSum += max(0L, totalNanos)
-        readStarts.addLast(startMs)
-        readNanos.addLast(max(0L, mainNanos))
+        val read = max(0L, mainNanos)
+        // A read counts for a second, or, over the bank, for as long as the bank takes to pay it back.
+        readEnds.addLast(startMs + max(BANK_WINDOW_MS, read / max(1L, bankMs * 1_000_000 / BANK_WINDOW_MS)))
+        readNanos.addLast(read)
         note(startMs, captured = true)
         // A slow read is one step down, no more; the bank and late captures are what back off further.
         val floor = if (mainNanos > slowReadMs * 1_000_000) min(maxIntervalMs, minIntervalMs * 2) else minIntervalMs
@@ -118,14 +126,19 @@ internal class CapturePacer(
         intervalMs = min(maxIntervalMs, intervalMs * 2)
     }
 
-    /** The main-thread time the reads of the second before [nowMs] used. */
+    /** The main-thread time of the reads that count at [nowMs]: those of the second before, and longer ones not paid back yet. */
     private fun bankUsedNanos(nowMs: Long): Long {
-        while (readStarts.isNotEmpty() && readStarts.first() <= nowMs - BANK_WINDOW_MS) {
-            readStarts.removeFirst()
-            readNanos.removeFirst()
-        }
         var sum = 0L
-        for (n in readNanos) sum += n
+        var i = 0
+        while (i < readEnds.size) {
+            if (readEnds[i] <= nowMs) {
+                readEnds.removeAt(i)
+                readNanos.removeAt(i)
+            } else {
+                sum += readNanos[i]
+                i++
+            }
+        }
         return sum
     }
 

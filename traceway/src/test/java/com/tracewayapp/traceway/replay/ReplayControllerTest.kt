@@ -359,6 +359,52 @@ class ReplayControllerTest {
     }
 
     @Test
+    fun aStillScreenStreamsNothingAfterItsFirstSegmentAndAChangeASegmentThatPlaysAlone() {
+        val scheduler = ManualScheduler()
+        val rows = RowScreens()
+        val frames = FakeSource().apply { screen = rows.screen(20) }
+        val recorder = WireframeRecorder(150, 5, frames, ManualMainThread(scheduler), scheduler::now)
+        val c = controller(scheduler, segmentMs = 10_000)
+        c.attach(recorder)
+        c.apply(Mode.STREAM, maxAgeMs = 600_000)
+        // The screen is captured once as streaming starts; then nothing draws for six segment windows.
+        scheduler.advance(60_000)
+        assertTrue(c.drainBlocking(1000))
+        assertEquals("the screen was read once", 1, frames.captures)
+        val still = segments()
+        assertEquals("only the segment the screen was captured in", 1, still.size)
+        assertEquals(0L, still.single()["segmentIndex"])
+
+        // Something changes: the segment of that window goes up, and plays on its own (a full snapshot first).
+        scheduler.advance(3_000)
+        frames.screen = rows.screen(20) { if (it == 3) "row 3 changed" else "row $it" }
+        frames.draw()
+        scheduler.advance(7_000)
+        assertTrue(c.drainBlocking(1000))
+        val after = segments()
+        assertEquals(2, after.size)
+        assertEquals("segment indexes have no hole", 1L, after[1]["segmentIndex"])
+        @Suppress("UNCHECKED_CAST")
+        val events = after[1]["events"] as List<Map<String, Any?>>
+        assertEquals("meta, then the full snapshot of the screen as it was", listOf(4L, 2L), events.take(2).map { it["type"] })
+        assertEquals("then the change, 3 s into the window", 1, events.count { it["type"] == 3L })
+        assertEquals("one request more", 2, http.requests.size)
+        // A touch that changes nothing on the screen is still something to replay.
+        recorder.pointerDown(1, 10f, 10f, touch = true)
+        recorder.pointerUp(1, 10f, 10f, touch = true, tap = true)
+        scheduler.advance(10_000)
+        assertTrue(c.drainBlocking(1000))
+        assertEquals("a tap alone", 3, segments().size)
+        scheduler.advance(30_000)
+        assertTrue(c.drainBlocking(1000))
+        assertEquals("still again", 3, segments().size)
+        // An exception on a still screen gets its clip all the same.
+        assertTrue(c.flush(30_000, "e1"))
+        assertTrue(c.drainBlocking(1000))
+        assertEquals(1, segments().count { it["exceptionId"] == "e1" })
+    }
+
+    @Test
     fun theSegmentCutWhenStreamingEndsWithStricterMaskingIsNotUploaded() {
         val scheduler = ManualScheduler()
         val frames = FakeSource().apply {

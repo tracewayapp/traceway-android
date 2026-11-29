@@ -137,7 +137,7 @@ class TracewayInteraction internal constructor(
         val KEY: ContextKey<TracewayInteraction> = ContextKey.named("traceway.interaction")
 
         /** The interaction the code running now belongs to, if any. */
-        val current: TracewayInteraction? get() = guarded("interaction.current", null) { Context.current().get(KEY) }
+        val current: TracewayInteraction? get() = guarded("interaction.current", null) { TracewayClient.contextOrNull()?.get(KEY) }
 
         /** The OpenTelemetry context of [current], for spans and records made inside it. */
         fun currentContext(): Context? = current?.context
