@@ -1,4 +1,4 @@
-## 2.1.0 — unreleased
+## 2.1.0 — 2026-11-30
 
 Parity with the browser, Flutter and iOS SDKs: the same API names, wire format and replay architecture. The SDK and its Gradle plugin share the version 2.1.0, and the SDK leaves beta.
 
