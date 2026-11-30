@@ -190,6 +190,7 @@ class AppVitalsTest {
     @Test
     fun aBlockedMainThreadIsAHangOnlyInTheForeground() {
         vitals.start(null)
+        vitals.lifecycleChanged(true)
         host.runMain()
         r.scheduler.advance(20)
         // The main thread is busy for 300 ms: the probe posted now waits.
@@ -215,8 +216,54 @@ class AppVitalsTest {
     }
 
     @Test
+    fun aProcessStartedInTheBackgroundReportsNoHangForItsStartup() {
+        val stalls = ArrayList<Long>()
+        val listener = object : HangListener {
+            override val thresholdMs = 150L
+            override fun stalled(blockedMs: Long) {
+                stalls.add(blockedMs)
+            }
+
+            override fun ended(blockedMs: Long, report: Boolean) {}
+        }
+        vitals = AppVitals(
+            r.recorder,
+            currentScreen = { screen },
+            scheduler = r.scheduler,
+            elapsedMs = { r.scheduler.nowMs },
+            uptimeMs = { r.scheduler.nowMs },
+            epochMs = { r.scheduler.nowMs },
+            hangThresholdMs = 150,
+            watchdogIntervalMs = 20,
+            host = host,
+            hangListener = listener,
+        )
+        // Started for a broadcast or a job: the rest of Application.onCreate and the receiver keep the main thread
+        // busy for 300 ms before it gets to the messages posted while the SDK started.
+        vitals.watchColdStart(clock, clock)
+        vitals.start(null)
+        r.scheduler.advance(300)
+        host.runMain()
+        host.launch!!(LaunchInfo(importanceForeground = false, sawActivity = false))
+        r.recorder.flush()
+        assertTrue("no AppHang issue for a start nobody watched: $stalls", stalls.isEmpty())
+        assertTrue("and no app.hang", r.bodies.isEmpty())
+
+        // An activity starts: the app is in the foreground, and a block there is a hang.
+        vitals.lifecycleChanged(true)
+        host.runMain()
+        r.scheduler.advance(20)
+        r.scheduler.advance(300)
+        host.runMain()
+        r.recorder.flush()
+        assertEquals(1.0, r.decoded.sums["app.hang|screen=/cart"])
+        assertTrue(stalls.isNotEmpty())
+    }
+
+    @Test
     fun aShortDelayOrADebuggerIsNotAHang() {
         vitals.start(null)
+        vitals.lifecycleChanged(true)
         r.scheduler.advance(100)
         host.runMain()
         host.debugger = true
@@ -233,6 +280,7 @@ class AppVitalsTest {
         vitals.stop()
         vitals = vitals(reportHangsInDebug = true)
         vitals.start(null)
+        vitals.lifecycleChanged(true)
         host.runMain()
         host.debugger = true
         r.scheduler.advance(20)

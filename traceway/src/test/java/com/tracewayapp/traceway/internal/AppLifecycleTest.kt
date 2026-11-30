@@ -87,6 +87,24 @@ class AppLifecycleTest {
     }
 
     @Test
+    fun anActivityThatClosesOverTheOneOnScreenAtInstallIsNotTheBackground() {
+        val before = Robolectric.buildActivity(Activity::class.java).setup()
+        val (lifecycle, seen) = installed()
+        // A translucent or dialog-themed activity opens over it and closes: the one below was never stopped.
+        val over = Robolectric.buildActivity(Activity::class.java).setup()
+        over.pause().stop().destroy()
+        settle()
+        assertTrue("the activity from before the install is still on screen", lifecycle.isForeground)
+        assertEquals(listOf("foreground"), seen.events)
+        // It leaves: now the app is in the background.
+        before.pause().stop()
+        settle()
+        assertFalse(lifecycle.isForeground)
+        assertEquals(listOf("foreground", "background"), seen.events)
+        lifecycle.uninstall()
+    }
+
+    @Test
     fun withNothingOnScreenAtInstallTheForegroundWaitsForAnActivity() {
         val (lifecycle, seen) = installed()
         assertFalse(lifecycle.isForeground)

@@ -136,8 +136,14 @@ private const val MAX_GLOBAL_ATTRIBUTES = 64
 private const val MAX_EMIT_DEPTH = 4
 private const val MAX_REQUEST_SPANS = 256
 
+/** The frames kept of a stack trace whose throwable could not be formatted (its own code threw). */
+private const val FALLBACK_STACK_FRAMES = 500
+
 /** How long the crash handler may hold the crashing thread before handing the crash to the platform. */
 private const val CRASH_BUDGET_MS = 2500L
+
+/** What must be left of [CRASH_BUDGET_MS] for the crash handler to cut a streaming session's last segment. */
+private const val CRASH_SEGMENT_MIN_MS = 1000L
 
 /** `traceway.collection.health` waits this long after the first drop, then twice as long each time, up to [MAX_HEALTH_DELAY_MS]. */
 private const val HEALTH_DELAY_MS = 1_000L
@@ -1257,7 +1263,8 @@ class TracewayClient private constructor(
     private fun safeStackTrace(error: Throwable): String = try {
         formatException(error)
     } catch (_: Throwable) {
-        val frames = runCatching { error.stackTrace.joinToString("\n") { "\tat $it" } }.getOrDefault("")
+        // Bounded like the formatter's: the top frames.
+        val frames = runCatching { error.stackTrace.take(FALLBACK_STACK_FRAMES).joinToString("\n") { "\tat $it" } }.getOrDefault("")
         "${error.javaClass.name}\n$frames"
     }
 
@@ -1781,24 +1788,38 @@ class TracewayClient private constructor(
         }
     }
 
-    /** Flushes (up to [timeoutMs]) and stops the SDK. [Traceway.init] starts it again. Blocks. */
+    /**
+     * Flushes (up to [timeoutMs]) and stops the SDK. [Traceway.init] starts
+     * it again. Blocks the calling thread: on the main thread for
+     * [MAIN_THREAD_FLUSH_MS] (2 s) at most in all, as [flush] does, whatever
+     * [timeoutMs] says; what the processors still export after that (a
+     * request in flight to a server that does not answer) is waited for on
+     * a thread of its own, which then ends the shutdown.
+     */
     @JvmOverloads
     fun shutdown(timeoutMs: Long = 10_000) {
         synchronized(shutdownLock) {
             if (isShutdown || shuttingDown) return
             shuttingDown = true
         }
+        // On the main thread every wait below shares one deadline: a longer one would be an ANR (5 s).
+        val onMain = isMainThread()
+        val deadline = System.currentTimeMillis() + maxOf(0L, minOf(timeoutMs, MAIN_THREAD_FLUSH_MS))
+        fun left() = maxOf(1L, deadline - System.currentTimeMillis())
         // Every part on its own: one that fails must not leave the others (hooks, threads) behind.
-        guarded("shutdown wait") { awaitQuietly(readyLatch, timeoutMs) }
+        guarded("shutdown wait") { awaitQuietly(readyLatch, if (onMain) left() else timeoutMs) }
         guarded("shutdown session") {
             synchronized(lock) {
+                // A streaming session's seconds since its last segment: cut before the session's end, which counts
+                // them, and before the flush below, which sends them.
+                guarded("shutdown segment") { replay.cutNow() }
                 sessions?.current?.let { emitSessionEnd(it, scheduler.now()) }
                 // The session may go on after a restart: its memory is observed when it ends.
                 if (options.captureMetrics) memoryPeaks.remember(sessions?.currentId)
             }
         }
         guarded("shutdown vitals") { vitals?.stop() }
-        flush(timeoutMs)
+        if (onMain) guarded("flush") { flushUnguarded(left()) } else flush(timeoutMs)
         guarded("shutdown metrics") { metrics.stop() }
         isShutdown = true
         guarded("shutdown timers") {
@@ -1822,17 +1843,40 @@ class TracewayClient private constructor(
         // What the processors still export from here is written to disk, for the next start, not sent; without a
         // place on disk it is sent.
         if (keepsOnDisk()) setPersistOnly(true)
-        guarded("shutdown providers") {
-            loggerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
-            tracerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
+        val finish = {
+            // The clips the flush could not send (the device is offline) wait on disk for the next start.
+            guarded("shutdown replay spool") { replay.spool() }
+            guarded("shutdown providers") {
+                loggerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
+                tracerProvider?.shutdown()?.join(2, TimeUnit.SECONDS)
+            }
+            // After the processors' last export: a batch that fails then is still queued on disk for the next start.
+            guarded("shutdown outbox") {
+                outbox?.dispose()
+                tracewayOutbox?.dispose()
+            }
+            guarded("shutdown scheduler") { scheduler.shutdown() }
+            synchronized(Companion) { if (current === this) current = null }
         }
-        // After the processors' last export: a batch that fails then is still queued on disk for the next start.
-        guarded("shutdown outbox") {
-            outbox?.dispose()
-            tracewayOutbox?.dispose()
+        if (!onMain) {
+            finish()
+            return
         }
-        guarded("shutdown scheduler") { scheduler.shutdown() }
-        synchronized(Companion) { if (current === this) current = null }
+        // The processors' last export can be stuck behind a request in flight (2 s each to give up on): that wait
+        // is not the main thread's, which only waits for what is left of its 2 s.
+        val done = CountDownLatch(1)
+        val started = guarded("shutdown thread", false) {
+            Thread({
+                try {
+                    finish()
+                } finally {
+                    done.countDown()
+                }
+            }, "TracewayShutdown").apply { isDaemon = true }.start()
+            true
+        }
+        // No thread to be had: the end of the shutdown is not left undone.
+        if (started) awaitQuietly(done, left()) else finish()
     }
 
     private val shutdownLock = Any()
@@ -1844,6 +1888,9 @@ class TracewayClient private constructor(
     private fun keepsOnDisk(): Boolean = guarded("outbox", false) {
         outbox?.usable == true && (tracewayOutbox == null || tracewayOutbox?.usable == true)
     }
+
+    /** How many batches the outboxes could not keep so far. */
+    private fun outboxRefusals(): Int = guarded("outbox", 0) { (outbox?.refused ?: 0) + (tracewayOutbox?.refused ?: 0) }
 
     private fun setPersistOnly(on: Boolean) {
         guarded("persistOnly") {
@@ -1859,8 +1906,9 @@ class TracewayClient private constructor(
      * with its breadcrumbs and replay clip to disk (nothing in flight would
      * survive), then try to send it all for a moment. What does not make it
      * is sent at the next start. Without a place on disk
-     * ([TracewayOptions.persistToDisk] off, or no usable directory) it is
-     * sent right away instead, on any thread, within the same budget.
+     * ([TracewayOptions.persistToDisk] off, or no usable directory), or when
+     * the disk does not take it (it is full), it is sent right away
+     * instead, on any thread, within the same budget.
      */
     private fun captureCrash(thread: Thread, error: Throwable) {
         if (isShutdown) return
@@ -1882,6 +1930,7 @@ class TracewayClient private constructor(
             // Nothing in flight would survive the process: from here on every export is written to the outbox, when
             // there is one that can keep it. Otherwise what is exported goes out live, and is waited for below.
             val toDisk = keepsOnDisk()
+            val refused = outboxRefusals()
             if (toDisk) setPersistOnly(true)
             synchronized(lock) {
                 if (options.captureMetrics) metrics.crash()
@@ -1897,6 +1946,9 @@ class TracewayClient private constructor(
             // The batch processors may still hold records from just before the crash.
             logSink?.forceFlush()?.join(minOf(300L, left()), TimeUnit.MILLISECONDS)
             spanSink?.forceFlush()?.join(minOf(150L, left()), TimeUnit.MILLISECONDS)
+            // A streaming session's seconds since its last segment, while the budget has room: assembled here and
+            // spooled with the crash's clip, for the next start to upload.
+            if (left() >= CRASH_SEGMENT_MIN_MS) guarded("crash segment") { synchronized(lock) { replay.cutNow() } }
             replay.spool(waitForClipsMs = minOf(500L, left()))
             val (session, entries) = synchronized(lock) {
                 saveTriggerProgress(now = true)
@@ -1905,13 +1957,15 @@ class TracewayClient private constructor(
             if (control.settings.persist) persisted?.saveNow(session, entries)
             if (options.captureMetrics) metrics.flush(final = true)
             store.flush()
-            if (!toDisk) {
-                // Nothing can wait for the next start: what the processors handed over is on its way now.
+            if (!toDisk || outboxRefusals() != refused) {
+                // Nothing can wait for the next start, or the disk did not take all of it (it is full, the directory
+                // is gone): what the processors handed over is on its way now, and is waited for on any thread.
                 logSink?.forceFlush()?.join(left(), TimeUnit.MILLISECONDS)
                 spanSink?.forceFlush()?.join(left(), TimeUnit.MILLISECONDS)
                 val pending = listOfNotNull(logExporter?.flush(), spanExporter?.flush(), recordings.flush())
                 CompletableResultCode.ofAll(pending).join(left(), TimeUnit.MILLISECONDS)
-            } else if (!isMainThread()) {
+            }
+            if (toDisk && !isMainThread()) {
                 // Everything is on disk now. Off the main thread, try to send it before the process ends; on it, the
                 // next start sends it rather than the screen staying frozen.
                 val pending = listOfNotNull(outbox?.drain(), tracewayOutbox?.drain(), recordings.flush())
@@ -2105,6 +2159,7 @@ class TracewayClient private constructor(
         val sdkInt = overrides?.sdkInt ?: android.os.Build.VERSION.SDK_INT
         val sessionsByPid = synchronized(lock) { previousProcessSessions }
         val answered = HashSet<Hang>()
+        var counted = false
         // A run that died of a crash has its issue: from the crash handler, or the native crash below.
         for (exit in unseen) {
             if (exit.reason != ExitReasons.REASON_CRASH && exit.reason != ExitReasons.REASON_CRASH_NATIVE) continue
@@ -2113,7 +2168,10 @@ class TracewayClient private constructor(
         for (exit in exits) {
             guarded("exit reason") {
                 when (exit.reason) {
-                    ExitReasons.REASON_LOW_MEMORY -> if (options.captureMetrics) metrics.oom()
+                    ExitReasons.REASON_LOW_MEMORY -> if (options.captureMetrics) {
+                        metrics.oom()
+                        counted = true
+                    }
                     ExitReasons.REASON_CRASH_NATIVE, ExitReasons.REASON_ANR -> {
                         val hang = if (exit.reason == ExitReasons.REASON_ANR) {
                             hangs.lastOrNull { it.pid == exit.pid && it.startedAtMs <= exit.timestampMs }
@@ -2134,6 +2192,7 @@ class TracewayClient private constructor(
                         emitPreviousRun(attrs, exit.timestampMs, (sessionsByPid[exit.pid.toString()] ?: hang?.sessionId))
                         if (options.captureMetrics) {
                             if (exit.reason == ExitReasons.REASON_ANR) metrics.anr() else metrics.crash()
+                            counted = true
                         }
                     }
                 }
@@ -2147,6 +2206,9 @@ class TracewayClient private constructor(
                 emitPreviousRun(attrs, hang.startedAtMs + hang.blockedMs, hang.sessionId ?: sessionsByPid[hang.pid.toString()])
             }
         }
+        // These exits are marked as seen already: their counts are kept (and sent) now, in the same store, since a
+        // run that dies before its metrics timer (a crash loop) would lose them for good.
+        if (counted) guarded("exit metrics") { metrics.flush(final = true) }
     }
 
     /** The exits newer than the newest one seen before, of any reason; the newest is remembered. None on a first start. */

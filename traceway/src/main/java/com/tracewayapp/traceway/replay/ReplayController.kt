@@ -66,6 +66,12 @@ internal class ReplayController(
     /** A segment of the stream was cut since it started: from then on only windows with changes are uploaded. */
     private var streamed = false
 
+    /**
+     * The session the stream runs for: the one current when stream mode was applied, or the first to start after.
+     * A session that starts while the one before it streamed is not streaming until [apply] says so.
+     */
+    private var streamSession: String? = null
+
     private val encodeLock = Object()
     private var encoding = 0
     private val idleWaiters = ArrayList<() -> Unit>()
@@ -105,12 +111,14 @@ internal class ReplayController(
         }
         val effective = if (mode == Mode.STREAM && !sessionSampled) Mode.BUFFER else mode
         val previous = this.mode
-        if (previous == Mode.STREAM && effective != Mode.STREAM) {
+        if (previous == Mode.STREAM && effective != Mode.STREAM && sessionId() == streamSession) {
             // What was recorded since the last segment still belongs to the
-            // session that was streaming.
+            // session that was streaming. A session that started since, and
+            // does not stream (it is outside the sample), uploads nothing.
             cutSegment()
         }
         this.mode = effective
+        streamSession = if (effective == Mode.STREAM) sessionId() else null
         if (effective == Mode.STREAM && previous != Mode.STREAM) {
             val now = scheduler.now()
             val cursor = sessionCursor
@@ -192,7 +200,8 @@ internal class ReplayController(
         val session = sessionId()
         if (session == null && !hasException) return false
         var from = since
-        val cursor = sessionCursor
+        // A cursor after now is from before the wall clock was set back: nothing of this window went up yet.
+        val cursor = sessionCursor?.takeIf { it <= until }
         if (session != null && cursor != null && cursor > from) from = cursor
         var clipped = false
         if (hasException && from != since) {
@@ -224,9 +233,10 @@ internal class ReplayController(
      * [session] overrides the current session, for the one that just ended.
      * A [timed] cut waits while an earlier clip is still being assembled: on
      * a device too slow to keep up the next segment covers more instead of
-     * clips piling up in memory.
+     * clips piling up in memory. [sync] assembles the segment on the calling
+     * thread.
      */
-    private fun cutSegment(session: String? = null, timed: Boolean = false) {
+    private fun cutSegment(session: String? = null, timed: Boolean = false, sync: Boolean = false) {
         val source = source
         val id = session ?: sessionId()
         if (source == null || id == null || mode != Mode.STREAM) return
@@ -239,7 +249,7 @@ internal class ReplayController(
         // window would send the same full snapshot (pictures included) for as long as the session lasts.
         if (streamed && !source.hasChanges(since, until)) return
         streamed = true
-        encode(since, until, session = id, index = nextSegmentIndex())
+        encode(since, until, session = id, index = nextSegmentIndex(), sync = sync)
     }
 
     private fun encode(
@@ -328,10 +338,20 @@ internal class ReplayController(
     fun onSessionStart() {
         sessionCursor = if (mode == Mode.STREAM) scheduler.now() else null
         streamed = false
+        // Stream mode applied before there was a session is this one's.
+        if (mode == Mode.STREAM && streamSession == null) streamSession = sessionId()
     }
 
     /** The app went to the background and may be killed there: a streaming session uploads what it has. */
     fun onPaused() = cutSegment()
+
+    /**
+     * The SDK stops or the process is about to die: a streaming session's
+     * seconds since its last segment become a segment now, assembled on the
+     * calling thread, so that it is counted and can be sent or spooled
+     * before the caller goes on.
+     */
+    fun cutNow() = cutSegment(sync = true)
 
     /** Completes once the clips being assembled are and the transport tried to send them. */
     fun drain(): CompletableResultCode {

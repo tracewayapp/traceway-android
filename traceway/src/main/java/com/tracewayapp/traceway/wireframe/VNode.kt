@@ -118,6 +118,13 @@ internal class WireframeFrame(
     /** The screen on top when the frame was taken, the replay's address. */
     val href: String? = null,
 ) {
+    /**
+     * When the recorder kept the frame, on the clock of [timestampMs]: a moment after it, since a frame is read on
+     * the main thread and kept from the capture thread. Set by the recorder, under its lock.
+     */
+    @JvmField
+    var keptAtMs: Long = timestampMs
+
     fun sameSize(other: WireframeFrame): Boolean = width == other.width && height == other.height
 }
 

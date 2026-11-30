@@ -532,4 +532,174 @@ class WireframeRecorderTest {
         recorder.push(frame(rows.screen(3)))
         assertEquals("frames after the reset are kept", 1, recorder.bufferedFrameCount)
     }
+
+    /** A thread whose tasks wait until the test runs them, so that a test decides how two threads interleave. */
+    private class SteppedThread : MainThread {
+        private val queue = ArrayList<() -> Unit>()
+        private val timers = ArrayList<() -> Unit>()
+
+        override fun isCurrent(): Boolean = false
+
+        override fun post(delayMs: Long, task: () -> Unit): com.tracewayapp.traceway.internal.Cancellable {
+            val list = if (delayMs > 0) timers else queue
+            list.add(task)
+            return com.tracewayapp.traceway.internal.Cancellable { list.remove(task) }
+        }
+
+        /** Runs what was posted before this call. */
+        fun run() = drain(queue)
+
+        /** Runs the delayed tasks posted before this call: their time has come. */
+        fun runTimers() = drain(timers)
+
+        private fun drain(list: ArrayList<() -> Unit>) {
+            val due = ArrayList(list)
+            list.clear()
+            due.forEach { it() }
+        }
+    }
+
+    @Test
+    fun `a frame read before the buffer was cleared is dropped though it arrives after the reset`() {
+        val main = SteppedThread()
+        val capture = SteppedThread()
+        source.maskAllInputs = false
+        source.screen = rows.screen(1) { "typed $it" }
+        val recorder = WireframeRecorder(50, 10, source, main, scheduler::now, captureThread = capture)
+        recorder.start()
+        main.run() // observes the screen and asks for a capture
+        capture.run() // the tick, which posts the read
+        main.run() // the read: its frame is on its way to the capture thread
+        assertEquals(1, source.captures)
+
+        // Masking is switched on: what was recorded is dropped, and the reset runs on the main thread right after the read.
+        recorder.maskAllInputs = true
+        source.screen = rows.screen(1) { "***** $it" }
+        recorder.clearBuffer()
+        main.run()
+        assertEquals(1, source.resets)
+        // Only now does the capture thread get to the frame that was read before the change.
+        capture.run()
+        assertEquals("it shows what was typed", 0, recorder.bufferedFrameCount)
+        main.run()
+        capture.run()
+        assertEquals("the screen as it is masked", 1, recorder.bufferedFrameCount)
+        scheduler.advance(10)
+        val clip = Json.stringify(recorder.captureRecording("c")!!.events)
+        assertFalse(clip, clip.contains("typed"))
+    }
+
+    @Test
+    fun `a frame read before the recorder stopped does not come after its blank screen`() {
+        val main = SteppedThread()
+        val capture = SteppedThread()
+        source.screen = rows.screen(1)
+        val recorder = WireframeRecorder(50, 10, source, main, scheduler::now, captureThread = capture)
+        recorder.start()
+        main.run()
+        capture.run()
+        main.run()
+        capture.run()
+        assertEquals(1, recorder.bufferedFrameCount)
+        scheduler.advance(300)
+        source.screen = rows.screen(2)
+        source.draw()
+        capture.runTimers() // the next look: the screen changed
+        main.run() // the read
+        assertEquals(2, source.captures)
+        // The recorder is switched off before the capture thread gets to the frame.
+        recorder.stop()
+        main.run()
+        capture.run()
+        assertEquals("the screen, then nothing", 2, recorder.bufferedFrameCount)
+        scheduler.advance(10)
+        assertFalse("nothing is on screen once stopped", recorder.hasFrames(scheduler.now() - 5, scheduler.now()))
+    }
+
+    @Test
+    fun `ticks dropped while a slow read is paid back are counted once an interval`() {
+        // The read of the first capture takes 300 ms of the main thread: three seconds of the bank.
+        var slowNanos = 0L
+        val slow = object : WireframeFrameSource by source {
+            override fun capture(timestampMs: Long, href: String?): WireframeFrame? {
+                if (source.captures == 0) slowNanos = 300_000_000L
+                return source.capture(timestampMs, href)
+            }
+        }
+        source.screen = rows.screen(0)
+        val recorder = WireframeRecorder(
+            500, 5, slow, ManualMainThread(scheduler), scheduler::now,
+            nanos = { scheduler.now() * 1_000_000L + slowNanos },
+        )
+        recorder.start()
+        scheduler.runDue()
+        assertEquals(1, source.captures)
+        // The screen goes on redrawing while no capture may start: 2.6 of the three seconds (the read itself took 0.3).
+        for (i in 0 until 165) {
+            source.screen = rows.screen(i % 7)
+            source.draw()
+            scheduler.advance(16)
+        }
+        assertEquals("no capture while the read is paid back", 1, source.captures)
+        // Each dropped tick doubles the interval (400 ms, 800 ms, then a second at most): a tick was due four times,
+        // give or take the one at the edge, not at each of the recorder's looks in between.
+        assertTrue("dropped ${recorder.pacer.dropped}", recorder.pacer.dropped in 3..5)
+    }
+
+    @Test
+    fun `the wall clock set back stalls neither the captures nor the clips`() {
+        // The wall clock stamps frames and touches; captures are paced on a clock that only goes forward.
+        val steady = ManualScheduler()
+        var ahead = 0L
+        val wall = { steady.now() + ahead }
+        source.screen = rows.screen(0)
+        val recorder = WireframeRecorder(50, 5, source, ManualMainThread(steady), wall, nanos = { steady.now() * 1_000_000L })
+        fun pass(ms: Long) = steady.advance(ms)
+        recorder.start()
+        steady.runDue()
+        for (i in 1..3) {
+            pass(1000)
+            source.screen = rows.screen(i)
+            source.draw()
+            pass(200)
+        }
+        recorder.pointerDown(1, 10f, 20f, touch = true)
+        recorder.pointerUp(1, 10f, 20f, touch = true, tap = true)
+        pass(300)
+        assertEquals(5, source.captures)
+        assertEquals(4, recorder.bufferedFrameCount)
+
+        // A time sync, or the user: ten minutes back.
+        ahead -= 600_000
+        pass(1000)
+        // What was recorded is as old as it was, on the clock as it is now: an exception gets its clip of the last
+        // seconds, the tap included.
+        val still = recorder.captureRecording("still", wall() - 30_000, wall())
+        assertNotNull("a clip of what was just recorded", still)
+        assertEquals(listOf("row 0", "row 1", "row 2", "row 3"), Mirror().apply { play(still!!.events) }.texts())
+        assertEquals(listOf(7, 9, 2), still!!.events.filter { it["type"] == 3 && data(it)["source"] == 2 }.map { data(it)["type"] })
+        assertTrue(still.events.all { (it["timestamp"] as Long) <= wall() })
+        assertEquals("from the first frame, as long ago as it was", wall() - 4900, still.startedAtMs)
+
+        // Captures go on at once, and their frames are kept.
+        source.screen = rows.screen(4)
+        source.draw()
+        pass(200)
+        assertEquals("captured without waiting for the clock to catch up", 6, source.captures)
+        recorder.pointerDown(1, 30f, 40f, touch = true)
+        recorder.pointerMove(1, 31f, 41f, touch = true)
+        pass(100)
+        recorder.pointerMove(1, 35f, 45f, touch = true)
+        recorder.pointerUp(1, 35f, 45f, touch = true, tap = false)
+        pass(500)
+        assertTrue(recorder.hasFrames(wall() - 30_000, wall()))
+        assertTrue(recorder.hasChanges(wall() - 1000, wall()))
+        val clip = recorder.captureRecording("after", wall() - 30_000, wall())!!
+        assertEquals(listOf("row 0", "row 1", "row 2", "row 3", "row 4"), Mirror().apply { play(clip.events) }.texts())
+        val times = clip.events.map { it["timestamp"] as Long }
+        assertEquals("in time order", times.sorted(), times)
+        assertTrue("all of it on the clock as it is now", times.all { it <= wall() })
+        val touches = clip.events.filter { it["type"] == 3 && data(it)["source"] != 0 }
+        assertEquals("the tap from before, then the new touch with its moves", 3 + 4, touches.size)
+    }
 }

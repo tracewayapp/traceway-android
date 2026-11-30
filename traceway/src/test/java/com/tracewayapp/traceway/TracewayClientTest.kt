@@ -926,6 +926,100 @@ class TracewayClientTest {
         assertNotNull(update.attr("traceway.replay.image_bytes"))
     }
 
+    private fun uploadedSegments() = http.to(RECORDINGS_URL).flatMap { com.tracewayapp.traceway.replay.segmentsOf(it) }
+
+    @Test
+    fun shutdownUploadsAStreamingSessionsLastSeconds() {
+        val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
+        val source = FakeReplaySource()
+        client.setReplaySource(source)
+        // Three seconds after the last segment was cut.
+        scheduler.advance(13_000)
+        val session = client.currentSessionId
+        val end = scheduler.now()
+        client.shutdown(2000)
+        assertEquals("the session is recorded up to the shutdown", end, source.captures.lastOrNull()?.until)
+        val last = uploadedSegments().last { it["sessionId"] == session }
+        assertEquals(com.tracewayapp.traceway.internal.Rfc3339.format(end), last["endedAt"])
+    }
+
+    @Test
+    fun shutdownKeepsTheSegmentsNotSentYetForTheNextStart() {
+        val state = tmp.newFolder("replay")
+        // The server is down for replays: segments wait for a retry.
+        http.handler = { request -> if (request.url == RECORDINGS_URL) HttpResponse(503) else serve(request) }
+        val options = TracewayOptions(screenCapture = true, recordAllSessions = true)
+        val client = start(options, stateDir = state)
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(13_000)
+        val session = client.currentSessionId
+        client.shutdown(2000)
+        val spool = File(recoveryDirectory(state), "recordings")
+        assertTrue("they wait on disk", spool.listFiles().orEmpty().isNotEmpty())
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        val next = start(options, stateDir = state, scheduler = ManualScheduler(nowMs = scheduler.now() + 1000))
+        next.setReplaySource(FakeReplaySource())
+        next.flush(2000)
+        assertTrue("and go up at the next start", uploadedEvents(session) > 0)
+    }
+
+    @Test
+    fun aCrashKeepsAStreamingSessionsLastSecondsForTheNextStart() {
+        val state = tmp.newFolder("replay")
+        val options = TracewayOptions(screenCapture = true, recordAllSessions = true)
+        val client = start(options, stateDir = state)
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(13_000)
+        val session = client.currentSessionId
+        val crashedAt = scheduler.now()
+        // Nothing leaves the device any more.
+        http.handler = { HttpResponse(0) }
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        TracewayClient.killForTest()
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        val next = start(options, stateDir = state, scheduler = ManualScheduler(nowMs = scheduler.now() + 1000))
+        next.setReplaySource(FakeReplaySource())
+        next.flush(2000)
+        val segments = uploadedSegments()
+        assertTrue("the crash's own clip: $segments", segments.any { it.containsKey("exceptionId") })
+        val ended = com.tracewayapp.traceway.internal.Rfc3339.format(crashedAt)
+        assertTrue(
+            "and the session's last segment, up to the crash: ${segments.map { it["sessionId"] to it["endedAt"] }}",
+            segments.any { it["sessionId"] == session && !it.containsKey("exceptionId") && it["endedAt"] == ended },
+        )
+    }
+
+    @Test
+    fun theWayAnEarlierRunEndedIsCountedThoughTheRunThatFoundItDiedBeforeItsMetricsWereSent() {
+        val dir = tmp.newFolder("state")
+        val exits = ArrayList<ExitRecord>()
+        val source = ExitSource { exits.sortedByDescending { it.timestampMs } }
+        start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 4321).shutdown(2000)
+        scheduler.advance(20 * 60_000L)
+        exits.add(ExitRecord(ExitReasons.REASON_ANR, scheduler.nowMs - 20_000, 4321, "shop", "Input dispatching timed out") { java.io.ByteArrayInputStream(fixture("anr_blocked.txt")) })
+        exits.add(ExitRecord(ExitReasons.REASON_LOW_MEMORY, scheduler.nowMs - 10_000, 6000, "shop", null))
+        // The run that reads them is killed a second later (a crash loop, a push), long before the metrics timer,
+        // and without a network.
+        http.handler = { HttpResponse(0) }
+        start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 9999)
+        scheduler.advance(1000)
+        TracewayClient.killForTest()
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        val later = ManualScheduler(nowMs = scheduler.now() + 60_000)
+        val third = start(TracewayOptions(), stateDir = dir, exitSource = source, pid = 10_000, scheduler = later)
+        third.flush(2000)
+        val sums = metricSums()
+        assertEquals("the ANR is counted once: $sums", 1.0, sums["app.anr"])
+        assertEquals(1.0, sums["app.oom"])
+        assertEquals(1.0, sums["app.user.affected|issue=anr"])
+    }
+
     @Test
     fun sessionEventsReportTheCaptureRateAndTheDroppedCaptures() {
         val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
@@ -1068,6 +1162,92 @@ class TracewayClientTest {
         assertEquals("true", crash!!.attributes["exception.unhandled"])
         assertEquals("fatal", crash.attributes["exception.message"])
         assertTrue("with its breadcrumbs", sent.any { it.body == "right before the crash" })
+    }
+
+    @Test
+    fun aCrashTheDiskCannotKeepIsSentInstead() {
+        val dir = tmp.newFolder("state")
+        val client = start(stateDir = dir, inMemory = false)
+        client.log("right before the crash")
+        client.flush(2000)
+        http.clear()
+        // The outbox was usable when the app started; then the disk fails (it is full, or the directory is gone).
+        val outbox = dir.walkTopDown().first { it.isDirectory && it.name == "outbox" }
+        assertTrue(outbox.deleteRecursively())
+        outbox.writeText("not a directory")
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        // The process would end here: what is neither on disk nor sent by now is lost.
+        val sent = http.to(LOGS_URL).flatMap { Otlp.logs(it.plain) }
+        val crash = sent.singleOrNull { it.eventName == "exception" }
+        assertNotNull("the crash left before the process ended: ${sent.map { it.eventName }}", crash)
+        assertEquals("fatal", crash!!.attributes["exception.message"])
+        assertTrue("with its breadcrumbs", sent.any { it.body == "right before the crash" })
+    }
+
+    @Test
+    fun aCrashTheDiskCannotKeepIsWaitedForUntilItIsSent() {
+        // Real threads: the send is on the I/O pool, and the crashing thread is the one that has to wait for it.
+        val dir = tmp.newFolder("state")
+        val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val slow = FakeHttp { request ->
+            if (request.url == LOGS_URL) {
+                java.util.concurrent.locks.LockSupport.parkNanos(50_000_000L)
+                answered.set(true)
+            }
+            serve(request)
+        }
+        val client = TracewayClient.initializeForTest(
+            CONNECTION,
+            TracewayOptions(remoteConfig = false),
+            TracewayTestOverrides(http = slow, scheduler = ExecutorScheduler(), stateDirectory = dir),
+        )
+        assertTrue(client.awaitReady())
+        client.flush(5000)
+        val outbox = dir.walkTopDown().first { it.isDirectory && it.name == "outbox" }
+        assertTrue(outbox.deleteRecursively())
+        outbox.writeText("not a directory")
+        answered.set(false)
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        assertTrue("the crash handler returned before the server had the crash", answered.get())
+        val sent = slow.to(LOGS_URL).flatMap { Otlp.logs(it.plain) }
+        assertEquals(1, sent.count { it.eventName == "exception" })
+    }
+
+    @Test
+    fun aCrashWithAnEndlessStackTraceIsKeptWithItsFirstAndLastFrames() {
+        val dir = tmp.newFolder("state")
+        var client = start(stateDir = dir, inMemory = false)
+        http.handler = { HttpResponse(0) }
+        // A StackOverflowError: over a hundred thousand frames, megabytes of text.
+        val overflow = StackOverflowError("stack size 8MB")
+        overflow.stackTrace = Array(120_000) { i ->
+            when {
+                i == 0 -> StackTraceElement("com.example.Tree", "deepest", "Tree.kt", 7)
+                i == 119_999 -> StackTraceElement("com.example.Main", "main", "Main.kt", 3)
+                else -> StackTraceElement("com.example.Tree", "descend", "Tree.kt", 12)
+            }
+        }
+        client.simulateCrash(Thread.currentThread(), overflow)
+        client.shutdown(2000)
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        client = start(stateDir = dir, inMemory = false)
+        client.flush(5000)
+        val sent = http.to(LOGS_URL).flatMap { Otlp.logs(it.plain) }
+        val crash = sent.singleOrNull { it.eventName == "exception" }
+        assertNotNull("the crash was kept and sent at the next start: ${sent.map { it.eventName }}", crash)
+        val trace = crash!!.attributes["exception.stacktrace"]!!
+        assertTrue("${trace.length} characters", trace.length <= 100 * 1024)
+        val lines = trace.split('\n')
+        assertEquals("java.lang.StackOverflowError: stack size 8MB", lines.first())
+        assertEquals("\tat com.example.Tree.deepest(Tree.kt:7)", lines[1])
+        assertEquals("the frames that led there", "\tat com.example.Main.main(Main.kt:3)", lines.last())
+        // Every line kept is a whole frame, but the one that says how many were left out.
+        val left = lines.drop(1).single { !it.startsWith("\tat ") }
+        val kept = lines.count { it.startsWith("\tat ") }
+        assertEquals("\t... ${120_000 - kept} frames left out ...", left)
+        assertTrue("frames from both ends: $kept", kept in 500..3000)
     }
 
     @Test

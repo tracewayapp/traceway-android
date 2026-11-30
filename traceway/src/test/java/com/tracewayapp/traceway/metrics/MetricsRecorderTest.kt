@@ -258,6 +258,46 @@ class MetricsRecorderTest {
     }
 
     @Test
+    fun theUserOfTheDayIsCountedAgainWhenTheRunThatCountedItDiedBeforeItsMetricsWereKept() {
+        val scheduler = ManualScheduler(nowMs = 20000L * 86_400_000L)
+        val r = recorder(persistent = true, scheduler = scheduler)
+        // The day's first start is for a push: the process is frozen or killed before any metrics flush, with its
+        // state on disk.
+        r.recorder.start()
+        r.recorder.crash()
+        r.store.flush()
+        assertTrue(r.bodies.isEmpty())
+
+        fun nextRun(): MetricsRecorder {
+            val reloaded = StateStore(r.dir).also { it.load() }
+            return MetricsRecorder(
+                control = r.control,
+                sessionId = { "session-b" },
+                installationId = { "install-1" },
+                resource = { emptyMap() },
+                send = { r.bodies.add(it); 200 },
+                store = { reloaded },
+                scheduler = scheduler,
+            ).also { run ->
+                run.start()
+                run.crash()
+                run.flush(final = true)
+                reloaded.flush()
+            }
+        }
+        // The user opens the app later that day: nothing of the lost run was counted.
+        nextRun()
+        assertEquals(
+            mapOf("app.user" to 1.0, "app.user.affected|issue=crash" to 1.0, "app.crash" to 1.0),
+            r.decoded.sums,
+        )
+        // That run's metrics were kept with the day: the one after it does not count the user again.
+        r.bodies.clear()
+        nextRun()
+        assertEquals(mapOf("app.crash" to 1.0), r.decoded.sums)
+    }
+
+    @Test
     fun aFailedUploadIsResentOnceRestampedAndMarkedAsARetry() {
         val r = recorder(statuses = listOf(503, 200, 200))
         r.recorder.sessionStarted("session-a")

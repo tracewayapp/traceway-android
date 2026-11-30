@@ -363,8 +363,9 @@ internal class AppVitals(
     )
 
     /**
-     * Registers for the activities of [application] and starts the hang
-     * watchdog. Call as early as possible, then [watchColdStart].
+     * Registers for the activities of [application]; the hang watchdog
+     * starts with the foreground ([lifecycleChanged]). Call as early as
+     * possible, then [watchColdStart].
      */
     fun start(application: Application?) {
         var coldStart = false
@@ -381,7 +382,10 @@ internal class AppVitals(
         } catch (_: Throwable) {
         }
         if (coldStart) awaitFirstFrame(h)
-        if (foreground) watchdog.start()
+        // A hang is the foreground's: the watchdog starts once the app is known to be there (an activity started,
+        // or one was on screen already), not with a process that a broadcast, a service or a job started, whose
+        // first probe would wait for the rest of the app's own start.
+        if (synchronized(lock) { foregroundKnown && foreground }) watchdog.start()
     }
 
     fun stop() {
