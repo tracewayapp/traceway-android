@@ -584,12 +584,14 @@ Traceway.client?.endRequest(handle, statusCode = 200, requestBytes = null, respo
 
 ```kotlin
 TracewayOptions(
-    propagateTraceHeaderUrls = listOf("https://api.example.com/"),
+    propagateTraceHeaderUrls = listOf("https://api.example.com"),
     propagateTraceHeaderUrlPatterns = listOf(Regex("^https://[a-z]+\\.example\\.com/")),
 )
 ```
 
-It is empty by default, because a header a server does not expect can break a strict CORS or request-signature check. A request that already carries a `traceparent` keeps it. Requests to Traceway and to the `telemetry` receivers never carry it.
+An entry of `propagateTraceHeaderUrls` that names a host matches that host only: `https://api.example.com` selects `https://api.example.com/users` and `https://api.example.com:8443/users`, not `https://api.example.com.other.net/` or `https://api.example.com@other.host/`; the scheme and the host compare without regard to case, a path after them (`https://api.example.com/v1`) exactly.
+
+Both are empty by default, because a header a server does not expect can break a strict CORS or request-signature check. A request that already carries a `traceparent` keeps it. Requests to Traceway and to the `telemetry` receivers never carry it.
 
 ## App performance metrics
 
@@ -711,7 +713,7 @@ No Traceway account or token is required. `telemetry` must have a shared `url` o
 | `remoteConfig` | `true` | Poll the server for collection settings over OpAMP |
 | `exportDelayMs` | `1000` | How long finished records wait to be sent as one batch (at least 50 ms) |
 | `telemetry` | — | Send logs, spans and metrics to another OTLP/HTTP receiver (see [Send telemetry to another OpenTelemetry provider](#send-telemetry-to-another-opentelemetry-provider)) |
-| `propagateTraceHeaderUrls` | `[]` | URL prefixes whose requests carry a W3C `traceparent` header (see [Network requests](#network-requests)) |
+| `propagateTraceHeaderUrls` | `[]` | URL prefixes whose requests carry a W3C `traceparent` header; an entry that names a host matches that host only (see [Network requests](#network-requests)) |
 | `ignoreErrors` | `null` (`DEFAULT_IGNORE_ERRORS`) | Exceptions and messages not to report: `String`s, `Regex`es and `java.util.regex.Pattern`s matched against `Type: message` (see [Errors and messages](#errors-and-messages)) |
 | `beforeCapture` | — | `(TracewayCapturedError) -> Boolean`: return false to drop an exception or a message |
 | `proguardUuid` | the Gradle plugin's | The R8 build UUID; the plugin's is read from the app's assets, so set it only to pin your own (see [Crashes and symbolication](#crashes-and-symbolication)) |

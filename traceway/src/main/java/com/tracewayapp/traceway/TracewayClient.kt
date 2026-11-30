@@ -67,6 +67,7 @@ import com.tracewayapp.traceway.internal.asLongExact
 import com.tracewayapp.traceway.internal.formatException
 import com.tracewayapp.traceway.internal.ProcessName
 import com.tracewayapp.traceway.internal.parseConnectionString
+import com.tracewayapp.traceway.internal.traceHeaderUrlMatches
 import com.tracewayapp.traceway.metrics.AppVitals
 import com.tracewayapp.traceway.metrics.HangWatchdog
 import com.tracewayapp.traceway.metrics.MemoryPeaks
@@ -1546,7 +1547,7 @@ class TracewayClient private constructor(
         endpoints?.isOwn(url) == true || routes.isOwn(url)
 
     private fun propagates(url: String): Boolean =
-        options.propagateTraceHeaderUrls.orEmpty().any { it != null && url.startsWith(it) } ||
+        options.propagateTraceHeaderUrls.orEmpty().any { it != null && traceHeaderUrlMatches(it, url) } ||
             options.propagateTraceHeaderUrlPatterns.orEmpty().any { it != null && it.containsMatchIn(url) }
 
     /**

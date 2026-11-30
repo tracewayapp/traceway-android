@@ -553,6 +553,94 @@ class TracewayClientTest {
         assertEquals("UnknownHostException", failed.attributes.get(AttributeKey.stringKey("error.type")))
     }
 
+    /** Whether a request to [url] gets a `traceparent` header when [entry] is the only string in `propagateTraceHeaderUrls`. */
+    private fun propagatesTo(entry: String, url: String): Boolean {
+        TracewayClient.resetForTest()
+        val client = start(TracewayOptions(propagateTraceHeaderUrls = listOf(entry)))
+        return client.startRequest("GET", url)!!.traceparent != null
+    }
+
+    @Test
+    fun aTraceHeaderEntryThatNamesAHostMatchesThatHostOnly() {
+        val host = "https://api.example.com"
+        val expected = listOf(
+            "https://api.example.com" to true,
+            "https://api.example.com/x" to true,
+            "https://api.example.com?x=1" to true,
+            "https://api.example.com#top" to true,
+            "https://api.example.com:8443/x" to true,
+            "https://api.example.com:8443" to true,
+            "https://API.example.com/x" to true,
+            "https://api.example.com.other.net/x" to false,
+            "https://api.example.com@other.host/x" to false,
+            "https://api.example.com:pass@other.host/x" to false,
+            "https://api.example.com:443@other.host/x" to false,
+            "https://api.example.community/x" to false,
+            "https://api.example.com-other.net/x" to false,
+            "http://api.example.com/x" to false,
+        )
+        val got = expected.map { (url, _) -> url to propagatesTo(host, url) }
+        assertEquals(expected.joinToString("\n"), got.joinToString("\n"))
+    }
+
+    @Test
+    fun aTraceHeaderEntryIsStillAPrefixAndItsHostComparesWithoutCase() {
+        val expected = listOf(
+            // A path prefix on the right host.
+            Triple("https://api.example.com/", "https://api.example.com/x", true),
+            Triple("https://api.example.com/", "https://api.example.com.other.net/", false),
+            Triple("https://api.example.com/", "https://api.example.com", false),
+            Triple("https://api.example.com/v1", "https://api.example.com/v1/users", true),
+            Triple("https://api.example.com/v1", "https://api.example.com/v1beta", true),
+            Triple("https://api.example.com/v1", "https://API.example.com/v1/users", true),
+            Triple("https://api.example.com/v1", "https://api.example.com/V1/users", false),
+            // An entry with a port names that port.
+            Triple("https://api.example.com:8443", "https://api.example.com:8443/x", true),
+            Triple("https://api.example.com:8443", "https://api.example.com:8443", true),
+            Triple("https://api.example.com:8443", "https://api.example.com:84430/x", false),
+            Triple("https://api.example.com:8443", "https://api.example.com:8443@h/", false),
+            Triple("https://api.example.com:8443", "https://api.example.com/x", false),
+            Triple("https://[::1]", "https://[::1]:8443/x", true),
+            Triple("https://[::1]", "https://[::1]@other.host/x", false),
+            Triple("https://[::1]:8443", "https://[::1]:84430/x", false),
+            // The scheme and the host compare without case, in ASCII only; the rest compares exactly.
+            Triple("HTTPS://API.EXAMPLE.COM", "https://api.example.com/x", true),
+            Triple("https://api.example.com", "HTTPS://API.EXAMPLE.COM/x", true),
+            Triple("https://api.example.com", "https://ap\u0131.example.com/x", false),
+            Triple("https://kiosk.example.com", "https://\u212Aiosk.example.com/x", false),
+            // No host named: a plain prefix, as before.
+            Triple("https://", "https://anything.example.net/x", true),
+            Triple("https://", "http://anything.example.net/x", false),
+            Triple("https://", "HTTPS://anything.example.net/x", false),
+            Triple("http", "https://api.example.com/x", true),
+            Triple("http", "http://api.example.com.other.net/x", true),
+            Triple("api.example.com", "api.example.com.other.net/x", true),
+            Triple("", "https://api.example.com/x", true),
+        )
+        val got = expected.map { (entry, url, _) -> Triple(entry, url, propagatesTo(entry, url)) }
+        assertEquals(expected.joinToString("\n"), got.joinToString("\n"))
+    }
+
+    @Test
+    fun aTraceHeaderEntryMatchesTheUrlAsOkHttpWritesIt() {
+        // OkHttp writes the host in lower case, leaves out the scheme's own port and adds the "/" of an empty path.
+        fun okHttp(url: String): String = okhttp3.Request.Builder().url(url).build().url.toString()
+        assertEquals("https://api.example.com/x", okHttp("https://API.example.com:443/x"))
+        val expected = listOf(
+            Triple("https://API.example.com", "https://api.example.com", true),
+            Triple("https://api.example.com", "https://API.example.com:443/x", true),
+            Triple("https://api.example.com", "https://api.example.com?x=1", true),
+            Triple("https://api.example.com", "https://api.example.com:8443/x", true),
+            Triple("https://api.example.com", "https://api.example.com.other.net/x", false),
+            Triple("https://api.example.com", "https://api.example.com@other.host/x", false),
+            Triple("https://api.example.com", "https://api.example.com:pass@other.host/x", false),
+            Triple("https://api.example.com", "https://api.example.com:443@other.host/x", false),
+            Triple("https://api.example.com", "https://api.example.community/x", false),
+        )
+        val got = expected.map { (entry, url, _) -> Triple(entry, url, propagatesTo(entry, okHttp(url))) }
+        assertEquals(expected.joinToString("\n"), got.joinToString("\n"))
+    }
+
     // ---------------------------------------------------------------- replay
 
     @Test
