@@ -172,8 +172,8 @@ class WireframeImagesTest {
 
     @Test
     fun imagesKeepToTheSessionBudget() {
-        var room = 1
-        val admitted = ArrayList<Int>()
+        // The budget counts what the session uploaded, elsewhere: here it only says whether a new picture is recorded.
+        var room = true
         lateinit var holder: LinearLayout
         lateinit var context: Context
         val s = RealScreen.open { a ->
@@ -182,18 +182,13 @@ class WireframeImagesTest {
             holder
         }.policy(TracewayImagePolicy.ALWAYS)
         s.capture.images.budget = object : ImageBudget {
-            override fun hasRoom(): Boolean = room > 0
-            override fun admit(bytes: Int): Boolean {
-                if (room <= 0) return false
-                room--
-                admitted.add(bytes)
-                return true
-            }
+            override fun hasRoom(): Boolean = room
         }
         assertEquals(listOf("im p0"), classes(s.settled()))
-        assertEquals(1, admitted.size)
-        assertTrue(admitted.single() in 1..WireframeImages.MAX_BYTES)
+        assertTrue(s.capture.images.all.single().bytes in 1..WireframeImages.MAX_BYTES)
 
+        // The session uploaded its 4 MiB of pictures.
+        room = false
         holder.addView(imageView(context, photo(color = Color.GREEN), 200, 100))
         val screen = s.settled()
         assertEquals("the one recorded stays, the new one is not", listOf("im p0", "im"), classes(screen))

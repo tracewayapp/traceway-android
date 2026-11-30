@@ -11,6 +11,7 @@ import android.util.Log
 import com.tracewayapp.traceway.interaction.PointerListener
 import com.tracewayapp.traceway.internal.Cancellable
 import com.tracewayapp.traceway.internal.Json
+import com.tracewayapp.traceway.replay.ClipPictures
 import com.tracewayapp.traceway.replay.ReplaySource
 import com.tracewayapp.traceway.replay.SessionRecordingPayload
 import java.util.concurrent.atomic.AtomicBoolean
@@ -579,7 +580,10 @@ internal class WireframeRecorder(
         }
     }
 
-    override fun captureRecording(clipId: String, sinceMs: Long?, untilMs: Long?): SessionRecordingPayload? {
+    override fun captureRecording(clipId: String, sinceMs: Long?, untilMs: Long?): SessionRecordingPayload? =
+        captureRecording(clipId, sinceMs, untilMs, null)
+
+    override fun captureRecording(clipId: String, sinceMs: Long?, untilMs: Long?, pictures: ClipPictures?): SessionRecordingPayload? {
         val frames: List<WireframeFrame>
         val pointers: List<WireframePointer>
         synchronized(lock) {
@@ -607,7 +611,7 @@ internal class WireframeRecorder(
             start = frames[index].timestampMs
         }
 
-        val images = ClipImageBudget()
+        val images = ClipImageBudget(pictures)
         val screenEvents = ArrayList<Map<String, Any?>>()
         fun snapshot(frame: WireframeFrame, at: Long) {
             screenEvents.add(

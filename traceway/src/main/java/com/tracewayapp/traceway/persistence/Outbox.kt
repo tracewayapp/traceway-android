@@ -4,6 +4,7 @@ import com.tracewayapp.traceway.core.OtlpDestination
 import com.tracewayapp.traceway.core.destinationDigest
 import com.tracewayapp.traceway.internal.Cancellable
 import com.tracewayapp.traceway.internal.HttpTransport
+import com.tracewayapp.traceway.internal.RefusalGates
 import com.tracewayapp.traceway.internal.TaskScheduler
 import com.tracewayapp.traceway.internal.isTransientFailure
 import com.tracewayapp.traceway.otel.OtlpEncoding
@@ -22,6 +23,11 @@ import java.util.concurrent.atomic.AtomicInteger
  * outbox per set of destinations, in its own directory, so batches queued
  * for one receiver never go to another.
  *
+ * While a destination is paused after a 401, 403 or 404
+ * ([com.tracewayapp.traceway.internal.RefusalGate]) its batches stay on
+ * disk and are not posted: a later drain, or the next start, sends them.
+ * The batch that was refused is deleted, like any rejected one.
+ *
  * Files are `<destinationKey>-<epochMs>-<n>.<kind>.pb`, written to a
  * `.tmp` file and renamed, so a crash never leaves half a batch behind.
  *
@@ -34,6 +40,8 @@ internal class Outbox(
     val destinations: Map<String, OtlpDestination>,
     private val http: HttpTransport,
     private val scheduler: TaskScheduler,
+    /** The client's, shared with the live exporters of the same destinations. */
+    private val gates: RefusalGates = RefusalGates(),
 ) {
     companion object {
         const val MAX_BATCHES = 200
@@ -275,15 +283,19 @@ internal class Outbox(
             prune()
             for (file in files()) {
                 if (disposed) return
+                val kind = if (file.name.endsWith(".traces.pb")) OtlpEncoding.KIND_TRACES else OtlpEncoding.KIND_LOGS
+                val destination = destinations[kind]
+                val gate = destination?.let { gates.of(it.url) }
+                // The server refused this destination a moment ago: the batch stays on disk, for a drain after the pause.
+                if (gate?.paused(scheduler.now()) == true) continue
                 val body = try {
                     file.readBytes()
                 } catch (_: Throwable) {
                     // Pruned or delivered meanwhile.
                     continue
                 }
-                val kind = if (file.name.endsWith(".traces.pb")) OtlpEncoding.KIND_TRACES else OtlpEncoding.KIND_LOGS
-                val destination = destinations[kind]
                 val status = if (destination == null) 400 else postOtlp(http, destination, body)
+                gate?.answered(status, scheduler.now())
                 if (isTransientFailure(status)) {
                     synchronized(lock) { attempts++ }
                     schedule(backoffMs())

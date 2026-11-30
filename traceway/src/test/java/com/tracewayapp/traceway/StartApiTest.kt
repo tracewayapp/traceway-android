@@ -643,7 +643,8 @@ class StartApiTest {
         assertEquals(sdkLog().toString(), 1, warnings.size)
         assertEquals(
             "W Traceway: the server rejected the project token (HTTP 401) at https://traceway.test. Copy the token from " +
-                "the project's Connection page into TracewayOptions(token = …)",
+                "the project's Connection page into TracewayOptions(token = …). Uploads to an address that refuses them " +
+                "pause: for a minute at first, up to 30 minutes while it keeps refusing",
             warnings.single(),
         )
         assertTrue(

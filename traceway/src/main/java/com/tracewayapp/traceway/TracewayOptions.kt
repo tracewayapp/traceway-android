@@ -147,7 +147,10 @@ data class TracewayOptions @JvmOverloads constructor(
      */
     val telemetry: TracewayTelemetry? = null,
 
-    /** URL prefixes whose requests carry a W3C `traceparent` header naming their client span. */
+    /**
+     * URL prefixes whose requests carry a W3C `traceparent` header naming their client span. An entry that
+     * names a host (`https://api.example.com`) matches that host only, on any port and without regard to case.
+     */
     val propagateTraceHeaderUrls: List<String>? = emptyList(),
 
     /**

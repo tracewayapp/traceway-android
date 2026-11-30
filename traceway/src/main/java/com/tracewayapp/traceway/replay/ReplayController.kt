@@ -269,7 +269,9 @@ internal class ReplayController(
         synchronized(encodeLock) { encoding++ }
         val work = {
             try {
-                val clip = source.captureRecording(clipId, since, until)
+                // The pictures the session's image budget lets this clip carry; the new ones are counted with it below.
+                val pictures = budget.pictures(budgetSession)
+                val clip = source.captureRecording(clipId, since, until, pictures)
                 if (clip != null && clip.events.isNotEmpty() && mode != Mode.OFF && transport.discards == discards) {
                     val segment = RecordingSegment(
                         exceptionId = exceptionId,
@@ -280,7 +282,7 @@ internal class ReplayController(
                         endedAtMs = clip.endedAtMs,
                         approxBytes = clip.approxBytes,
                     )
-                    if (budget.admit(budgetSession, 256 + segment.bytes, clip.events.size)) {
+                    if (budget.admit(budgetSession, 256 + segment.bytes, clip.events.size, pictures)) {
                         // Not queued when what was recorded was discarded while it was assembled.
                         transport.send(listOf(segment), discards)
                     }

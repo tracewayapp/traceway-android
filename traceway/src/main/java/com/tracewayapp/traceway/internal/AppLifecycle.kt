@@ -1,6 +1,7 @@
 package com.tracewayapp.traceway.internal
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
 import android.os.Bundle
 import android.os.Handler
@@ -46,6 +47,21 @@ internal class AppLifecycle(private val application: Application) : Application.
     @Volatile
     var isForeground: Boolean = false
         private set
+
+    /**
+     * Whether the app is known to be in the background: no activity of it is on screen and Android does not
+     * rank the process as foreground. A process started to show an activity has that rank from
+     * `Application.onCreate` on, before any activity exists; one started for a broadcast, a service or a job
+     * ranks lower. False when the rank cannot be read. A binder call.
+     */
+    fun inBackground(): Boolean {
+        if (isForeground) return false
+        return guarded("process importance", false) {
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance != ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        }
+    }
 
     /** The activity on top, if one is resumed. */
     val currentActivity: Activity? get() = resumed?.get()

@@ -3,6 +3,7 @@ package com.tracewayapp.traceway.otel
 import com.tracewayapp.traceway.core.OtlpDestination
 import com.tracewayapp.traceway.internal.HttpResponse
 import com.tracewayapp.traceway.internal.ManualScheduler
+import com.tracewayapp.traceway.internal.RefusalGates
 import com.tracewayapp.traceway.internal.SdkInfo
 import com.tracewayapp.traceway.persistence.Outbox
 import io.opentelemetry.sdk.common.CompletableResultCode
@@ -168,6 +169,37 @@ class OtlpExportersTest {
         scheduler.advance(2000)
         assertEquals(1, http.requests.size)
         assertTrue(exporter.flush().isDone)
+    }
+
+    @Test
+    fun theLiveExporterAndTheOutboxOfOneDestinationPauseTogether() {
+        val dir = tmp.newFolder("outbox")
+        val scheduler = ManualScheduler()
+        val http = FakeHttp { HttpResponse(401) }
+        val gates = RefusalGates()
+        val outbox = Outbox(dir, mapOf("logs" to logs, "traces" to traces), http, scheduler, gates).apply { claim() }
+        val exporter = OtlpLogExporter(logs, outbox, http, scheduler, gates = gates)
+        assertFalse(exporter.export(listOf(TestLog("refused live"))).isSuccess)
+        // A crashing process writes to disk whatever the endpoint answered last: the write is as before.
+        exporter.persistOnly = true
+        assertTrue(exporter.export(listOf(TestLog("written by a crashing process"))).isSuccess)
+        exporter.persistOnly = false
+        assertTrue(outbox.persistLog(TestLog("the crash itself")))
+        outbox.drain()
+        scheduler.advance(59_999)
+        assertEquals("the outbox posts nothing while the live exporter's endpoint is paused", 1, http.requests.size)
+        assertEquals(2, queued(dir).size)
+        // The outbox's refusal pauses the live exporter in turn: for two minutes, the second in a row.
+        scheduler.advance(1)
+        outbox.drain()
+        assertEquals(2, http.requests.size)
+        assertEquals("the refused batch is deleted, the other waits", 1, queued(dir).size)
+        scheduler.advance(119_999)
+        assertFalse(exporter.export(listOf(TestLog("too early"))).isSuccess)
+        assertEquals(2, http.requests.size)
+        scheduler.advance(1)
+        exporter.export(listOf(TestLog("after two minutes")))
+        assertEquals(3, http.requests.size)
     }
 
     @Test

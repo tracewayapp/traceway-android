@@ -4,6 +4,7 @@ import com.tracewayapp.traceway.guarded
 import com.tracewayapp.traceway.core.ControlState
 import com.tracewayapp.traceway.core.Ids
 import com.tracewayapp.traceway.internal.Cancellable
+import com.tracewayapp.traceway.internal.RefusalGate
 import com.tracewayapp.traceway.internal.SdkInfo
 import com.tracewayapp.traceway.internal.TaskScheduler
 import com.tracewayapp.traceway.internal.asJsonList
@@ -79,7 +80,7 @@ private const val DAY_MS = 86_400_000L
 private const val MAX_EARLY = 64
 
 /** Rejections a second attempt would get too. */
-private val PERMANENT_STATUSES = setOf(400, 401, 403, 413, 422)
+private val PERMANENT_STATUSES = setOf(400, 401, 403, 404, 413, 422)
 private val CUSTOM_NAME = Regex("^[a-z][a-z0-9_.]{0,62}$")
 private val RESERVED_PREFIX = Regex("^(browser|app|traceway|custom)\\.")
 private val GLOBAL_DIMENSION_KEY = Regex("^[a-z][a-z0-9_]{0,31}$")
@@ -95,6 +96,11 @@ private val GLOBAL_DIMENSION_KEY = Regex("^[a-z][a-z0-9_]{0,31}$")
  * one that failed, or whose process died first, is resent once: after the
  * next upload that works or on the next start. The server drops a resend it
  * already has by its batch id.
+ *
+ * After a 401, 403 or 404 the [gate] is paused: what a flush collected
+ * during the pause is dropped as a refused payload is, without a request
+ * and without being stored. A payload of an app that is leaving
+ * (`flush(final = true)`) is still stored, and resent like any that waits.
  *
  * Thread-safe: every method may be called from any thread. The recorder's
  * own lock is never held while it calls [sessionId], [installationId],
@@ -120,6 +126,8 @@ internal class MetricsRecorder(
      */
     storageScope: String = "",
     private val random: Random = defaultRandom(),
+    /** What is known about a server that refuses the metrics endpoint; the client's, by the endpoint's URL. */
+    private val gate: RefusalGate = RefusalGate(),
 ) {
     private val lock = ReentrantLock()
     private val idle = lock.newCondition()
@@ -496,6 +504,9 @@ internal class MetricsRecorder(
 
     /** A payload over the server's body limit is sent as two; only a single cell that is too large is dropped. */
     private fun sendBatch(batch: MetricBatch, drained: Drained, all: Map<String, String>, final: Boolean) {
+        // The server refused the endpoint a moment ago: the payload is dropped as a refused one is, with nothing
+        // encoded or stored for it. One of a process that may end soon is stored below all the same.
+        if (!final && gate.paused(now())) return
         val id = batchId()
         val attrs = LinkedHashMap<String, Any>()
         attrs["traceway.metrics"] = "aggregated"
@@ -536,7 +547,17 @@ internal class MetricsRecorder(
             pending.add(storage, id, body)
         }
         track {
+            if (gate.paused(now())) {
+                // Not posted to a paused endpoint. The last payload of a process that may end stays in the store,
+                // for the resend after the next upload that works or at the next start; any other is dropped.
+                lock.withLock {
+                    inFlight.remove(id)
+                    if (!final) pending.remove(storage, id)
+                }
+                return@track
+            }
             val status = attempt(body)
+            gate.answered(status, now())
             val failed = status == 0 || status == 429 || status >= 500
             lock.withLock {
                 inFlight.remove(id)
@@ -552,14 +573,18 @@ internal class MetricsRecorder(
         0
     }
 
-    /** The one retry of each waiting payload. It is forgotten before it is sent, whatever the answer will be. */
+    /**
+     * The one retry of each waiting payload. It is forgotten before it is sent, whatever the answer will be. While
+     * the endpoint is paused after a refusal nothing is taken from the store; of those taken together, the ones
+     * behind a refused one are not posted.
+     */
     private fun resend() {
-        if (control.metrics == null) return
+        if (control.metrics == null || gate.paused(now())) return
         val storage = store()
         val waiting = lock.withLock { pending.take(storage, inFlight) }
         for (entry in waiting) {
             val body = restampForRetry(entry.body, now()) ?: continue // A payload this run cannot read is dropped.
-            track { attempt(body) }
+            track { if (!gate.paused(now())) gate.answered(attempt(body), now()) }
         }
     }
 
