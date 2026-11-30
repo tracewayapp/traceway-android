@@ -58,6 +58,16 @@ class AppLifecycleTest {
     }
 
     @Test
+    fun withoutAnActivityTheProcessImportanceSaysWhetherTheAppIsInTheBackground() {
+        // Robolectric leaves a process its foreground importance, as Android gives one started to show an
+        // activity: the SDK's tests start in the foreground. BackgroundStartTest sets a lower one.
+        val (lifecycle, _) = installed()
+        assertFalse(lifecycle.isForeground)
+        assertFalse("foreground importance: not known to be in the background", lifecycle.inBackground())
+        lifecycle.uninstall()
+    }
+
+    @Test
     fun anActivityStartedBeforeTheSdkDoesNotEndTheForegroundWhenItStops() {
         val before = Robolectric.buildActivity(Activity::class.java).setup()
         val (lifecycle, seen) = installed()

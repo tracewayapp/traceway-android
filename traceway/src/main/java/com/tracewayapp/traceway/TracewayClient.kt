@@ -802,6 +802,9 @@ class TracewayClient private constructor(
         buildResource()
         setUpOTel(stateDir)
 
+        // A process started for a push, a job or a broadcast: nobody is in the app, and this start is no activity
+        // of a session. Asked before the lock: it is a binder call. Without an answer the start is a foreground one.
+        val lowImportance = guarded("background start", false) { lifecycle?.inBackground() == true }
         synchronized(lock) {
             // Sessions always run: their id correlates records, samples and keys trigger state. `sessions` only
             // decides whether the session records are sent.
@@ -814,7 +817,9 @@ class TracewayClient private constructor(
                 locked = { block -> synchronized(lock) { block() } },
             )
             sessions = manager
-            manager.start()
+            // An activity that started since has the lock to wait for before it can mark its activity: either it
+            // is seen here, or the session manager is there for it.
+            manager.start(background = lowImportance && lifecycle?.isForeground != true)
         }
 
         if (stateDir != null) {

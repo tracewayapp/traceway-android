@@ -117,6 +117,84 @@ class SessionManagerTest {
     }
 
     @Test
+    fun aStartInTheBackgroundContinuesAnOpenSessionWithoutBeingActivity() {
+        val dir = tmp.newFolder("state")
+        val first = StateStore(dir).apply { load() }
+        val a = manager(first).apply { start() }
+        val id = a.currentId!!
+        scheduler.nowMs += 40_000
+        a.markActivity()
+        val lastActivity = scheduler.nowMs
+        a.nextSegmentIndex()
+        first.flush()
+        // The process is killed; ten minutes later Android starts it for a push.
+        scheduler.nowMs += 10 * 60_000
+        val second = StateStore(dir).apply { load() }
+        val b = manager(second).apply { start(background = true) }
+        assertEquals(id, b.currentId)
+        assertEquals("resume:$id", events.last())
+        assertEquals(1, b.nextSegmentIndex())
+        // Its window still counts from when the user was last there.
+        scheduler.nowMs = lastActivity + SessionManager.DEFAULT_INACTIVITY_MS - 1
+        b.check()
+        assertEquals(id, b.currentId)
+        scheduler.nowMs += 1
+        b.check()
+        assertNull(b.currentId)
+        assertEquals(listOf("start:$id", "resume:$id", "end:$id@$lastActivity"), events)
+        b.stop()
+    }
+
+    @Test
+    fun activityAfterAStartInTheBackgroundIsTheSessionsAgain() {
+        val store = StateStore(null)
+        val a = manager(store).apply { start() }
+        val id = a.currentId!!
+        a.stop()
+        scheduler.nowMs += 10 * 60_000
+        val b = manager(store).apply { start(background = true) }
+        // The user opens the app a minute later: from then on the session counts from that.
+        scheduler.nowMs += 60_000
+        b.markActivity()
+        scheduler.nowMs += SessionManager.DEFAULT_INACTIVITY_MS - 1
+        b.check()
+        assertEquals(id, b.currentId)
+        b.stop()
+    }
+
+    @Test
+    fun aStartInTheBackgroundStartsNoSessionUntilTheNextActivity() {
+        val m = manager(StateStore(null)).apply { start(background = true) }
+        assertNull(m.currentId)
+        assertEquals(emptyList<String>(), events)
+        scheduler.advance(10 * 60_000)
+        assertNull("the periodic check starts none either", m.currentId)
+        m.markActivity()
+        val id = m.currentId
+        assertNotNull(id)
+        assertEquals(listOf("start:$id"), events)
+        m.stop()
+    }
+
+    @Test
+    fun aStartInTheBackgroundEndsASessionThatIsOverAndStartsNone() {
+        val dir = tmp.newFolder("state")
+        val first = StateStore(dir).apply { load() }
+        val a = manager(first).apply { start() }
+        val id = a.currentId!!
+        first.flush()
+        scheduler.nowMs += SessionManager.DEFAULT_INACTIVITY_MS + 60_000
+        val second = StateStore(dir).apply { load() }
+        val b = manager(second).apply { start(background = true) }
+        assertNull(b.currentId)
+        assertEquals(listOf("start:$id", "end:$id@1000000"), events)
+        b.markActivity()
+        assertNotEquals(id, b.currentId)
+        assertEquals("start:${b.currentId}", events.last())
+        b.stop()
+    }
+
+    @Test
     fun leavingTheAppIsTheSessionsLastActivityAndStartsNone() {
         val m = manager(StateStore(null)).apply { start() }
         val first = m.currentId!!

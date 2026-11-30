@@ -23,7 +23,9 @@ internal class SessionInfo(
  * earlier run left open (the app was killed in the background, as most
  * mobile sessions end) and that is over by the next start is ended first,
  * at its last activity, with what was [save]d with it; then the next one
- * starts.
+ * starts. A start in the background (a process Android started for a push,
+ * a job or a broadcast) is not the user: it continues a session still open
+ * without counting as activity, and starts none.
  *
  * Not thread-safe: the client calls it under its lock, and the 30 s check
  * runs through [locked], which takes that lock. The callbacks run on the
@@ -59,10 +61,17 @@ internal class SessionManager(
     val current: SessionInfo? get() = session
     val currentId: String? get() = session?.id
 
-    fun start() {
+    /**
+     * [background] when the app is known to be in the background as the SDK
+     * starts: nobody is in it, so the start is not activity. A stored
+     * session still inside its window goes on with the last activity it was
+     * stored with (the check ends it when that window is over), and no
+     * session is started: the next activity ([markActivity]) starts one.
+     */
+    fun start(background: Boolean = false) {
         if (started) return
         started = true
-        open()
+        open(background)
         scheduleCheck(++generation)
     }
 
@@ -139,10 +148,11 @@ internal class SessionManager(
         onEnd(current, endedAt)
     }
 
-    private fun open() {
+    private fun open(background: Boolean = false) {
         val now = now()
         val stored = store.get(STORE_KEY).asJsonObject()
         var resumed: SessionInfo? = null
+        var resumedActivity = now
         saved = null
         if (stored != null) {
             val id = stored["id"] as? String
@@ -151,6 +161,7 @@ internal class SessionManager(
             if (id != null && startedAt != null && lastActivity != null) {
                 if (now - lastActivity < inactivityMs && now - startedAt < maxDurationMs) {
                     resumed = SessionInfo(id, startedAt)
+                    resumedActivity = minOf(lastActivity, now)
                     segmentIndex = stored["segmentIndex"].asLongExact()?.toInt()?.coerceAtLeast(0) ?: 0
                     saved = stored["attributes"].asJsonObject()
                 } else {
@@ -162,9 +173,12 @@ internal class SessionManager(
             }
         }
         if (resumed == null) segmentIndex = 0
+        // Started in the background, nobody is in the app: no session starts, and the one still open stays as the
+        // user left it.
+        if (background && resumed == null) return
         val next = resumed ?: SessionInfo(Ids.uuidv4(), now)
         session = next
-        lastActivityMs = now
+        lastActivityMs = if (background) resumedActivity else now
         persist()
         onStart(next, resumed != null)
     }
