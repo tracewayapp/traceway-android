@@ -6,6 +6,7 @@ import com.tracewayapp.traceway.internal.ManualScheduler
 import com.tracewayapp.traceway.internal.Rfc3339
 import com.tracewayapp.traceway.metrics.Decoded
 import com.tracewayapp.traceway.metrics.recorder
+import com.tracewayapp.traceway.otel.Events
 import com.tracewayapp.traceway.otel.FakeHttp
 import com.tracewayapp.traceway.otel.Otlp
 import com.tracewayapp.traceway.otel.OtlpEncoding
@@ -262,9 +263,9 @@ class RefusedTokenBackoffTest {
         val dir = tmp.newFolder("outbox")
         val http = server { 401 }
         val outbox = Outbox(dir, mapOf("logs" to logs, "traces" to traces), http, scheduler).apply { claim() }
-        // An exception is written to the outbox and sent from there: one every 10 seconds, and a drain after each.
+        // A batch is written to the outbox and sent from there: one every 10 seconds, and a drain after each.
         everyTenSeconds {
-            assertTrue(outbox.add("logs", logBatch("exception $it")))
+            assertTrue(outbox.add("logs", logBatch("batch $it")))
             outbox.drain()
         }
         assertEquals(ASKED_AT, at)
@@ -538,7 +539,6 @@ class RefusedTokenBackoffTest {
             1,
             http.to(LOGS_URL).size,
         )
-        assertTrue("the exceptions written to disk meanwhile wait there: ${outboxFiles(dir)}", outboxFiles(dir) >= 2)
         assertEquals("the metrics endpoint is not paused: a payload with each flush", 3, http.to(METRICS_URL).size)
         scheduler.advance(59_999)
         client.captureException(IllegalStateException("still paused"))
@@ -548,6 +548,55 @@ class RefusedTokenBackoffTest {
         client.captureException(IllegalStateException("after the pause"))
         client.flush(2000)
         assertEquals("one request after the pause; refused again, the rest wait two minutes", 2, http.to(LOGS_URL).size)
+    }
+
+    /** The exceptions and messages in the outbox under [dir], by their text. */
+    private fun issuesOnDisk(dir: File): List<String> = dir.walkTopDown()
+        .filter { it.isFile && it.name.endsWith(".logs.pb") }
+        .flatMap { Otlp.logs(it.readBytes()) }
+        .filter { it.eventName == Events.EXCEPTION || it.eventName == Events.MESSAGE }
+        .map { (if (it.attributes["exception.unhandled"] == "true") "crash: " else "") + (it.attributes["exception.message"] ?: it.body) }
+        .toList()
+        .sorted()
+
+    /** A client whose logs endpoint answered 401 a moment ago, and what its outbox held when the pause began. */
+    private fun pausedClient(dir: File, http: FakeHttp): Pair<TracewayClient, List<String>> {
+        val client = client(dir, http)
+        client.captureException(IllegalStateException("refused"))
+        client.flush(2000)
+        assertEquals("the logs endpoint is paused", 1, http.to(LOGS_URL).size)
+        return client to issuesOnDisk(dir)
+    }
+
+    @Test
+    fun anExceptionOrAMessageDuringAPauseIsDroppedNotWrittenToTheOutbox() {
+        val dir = tmp.newFolder("state")
+        val http = FakeHttp { request -> HttpResponse(if (request.url == LOGS_URL) 401 else 200) }
+        val (client, before) = pausedClient(dir, http)
+        client.captureException(IllegalStateException("an exception during the pause"))
+        client.captureMessage("a message during the pause")
+        client.flush(2000)
+        assertEquals("nothing is written to disk for what is collected during the pause", before, issuesOnDisk(dir))
+        assertEquals("nor posted", 1, http.to(LOGS_URL).size)
+        // Once the pause is over an exception is written to disk first again, and sent from there.
+        scheduler.advance(60_000)
+        http.handler = { HttpResponse(200) }
+        client.captureException(IllegalStateException("after the pause"))
+        client.flush(2000)
+        val sent = http.to(LOGS_URL).drop(1).flatMap { Otlp.logs(it.plain) }.mapNotNull { it.attributes["exception.message"] }
+        assertTrue("$sent", "after the pause" in sent)
+        assertFalse("what the pause dropped is gone: $sent", "an exception during the pause" in sent)
+        assertEquals(emptyList<String>(), issuesOnDisk(dir))
+    }
+
+    @Test
+    fun aCrashDuringAPauseIsStillWrittenToTheOutbox() {
+        val dir = tmp.newFolder("state")
+        val http = FakeHttp { request -> HttpResponse(if (request.url == LOGS_URL) 401 else 200) }
+        val (client, before) = pausedClient(dir, http)
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        assertEquals("the crash is on disk, with what was there", (before + "crash: fatal").sorted(), issuesOnDisk(dir))
+        assertEquals("and not posted", 1, http.to(LOGS_URL).size)
     }
 
     @Test

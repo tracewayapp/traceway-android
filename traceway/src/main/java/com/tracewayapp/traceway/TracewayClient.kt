@@ -1056,6 +1056,7 @@ class TracewayClient private constructor(
         logSink = ls
         spanSink = ss
         val issueBox = tracewayOutbox ?: box
+        val issueGate = issueBox.destinations["logs"]?.let { gates.of(it.url) }
         val r = TelemetryRouter(
             control = control,
             buffer = buffer,
@@ -1081,6 +1082,11 @@ class TracewayClient private constructor(
                     }
                     stateDir == null || overrides?.logExporter != null -> false
                     crashing -> issueBox.persistLog(data).also { if (it) onItsWay() }
+                    // The server refuses the token or the address: what is collected during the pause is dropped,
+                    // and nothing is written to disk for it. The issue goes the live way, which fails it at once.
+                    // A crash and an issue of an earlier run (above, and the exit reasons) are written all the same.
+                    data.attributes.get(ATTR_UNHANDLED) != true && data.attributes.get(ATTR_PREVIOUS_RUN_KEY) != true &&
+                        issueGate?.paused(scheduler.now()) == true -> false
                     else -> {
                         // Off the caller's thread and the lock: the caller may be the main thread.
                         scheduler.disk {

@@ -184,7 +184,7 @@ class OtlpExportersTest {
         exporter.persistOnly = true
         assertTrue(exporter.export(listOf(TestLog("written by a crashing process"))).isSuccess)
         exporter.persistOnly = false
-        assertTrue(outbox.persistLog(TestLog("an exception, written before it is sent")))
+        assertTrue(outbox.persistLog(TestLog("the crash itself")))
         outbox.drain()
         scheduler.advance(59_999)
         assertEquals("the outbox posts nothing while the live exporter's endpoint is paused", 1, http.requests.size)
