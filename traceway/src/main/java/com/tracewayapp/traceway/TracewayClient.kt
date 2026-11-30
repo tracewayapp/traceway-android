@@ -57,6 +57,7 @@ import com.tracewayapp.traceway.internal.Json
 import com.tracewayapp.traceway.internal.LogCapture
 import com.tracewayapp.traceway.internal.NavigationCapture
 import com.tracewayapp.traceway.internal.NetworkState
+import com.tracewayapp.traceway.internal.RefusalGates
 import com.tracewayapp.traceway.internal.Rfc3339
 import com.tracewayapp.traceway.internal.SdkInfo
 import com.tracewayapp.traceway.internal.TaskScheduler
@@ -313,6 +314,9 @@ class TracewayClient private constructor(
     private val triggers: TriggerEngine
     private val scheduler: TaskScheduler = overrides?.scheduler ?: ExecutorScheduler()
     private val http: HttpTransport = overrides?.http ?: UrlConnectionTransport
+
+    /** One per endpoint URL: what posts to an endpoint that refuses the token or the address pauses together. */
+    private val gates = RefusalGates()
     private val recordings: RecordingsTransport
     private val replay: ReplayController
     private val metrics: MetricsRecorder
@@ -523,6 +527,7 @@ class TracewayClient private constructor(
             http = http,
             scheduler = scheduler,
             spoolDirectory = recoveryDirectory?.let { File(it, "recordings") },
+            gate = gates.of(endpoints?.recordings ?: ""),
         )
         // A streamed segment must leave before the frame ring wraps.
         val fps = CapturePacer.clampFps(options.fps)
@@ -548,6 +553,7 @@ class TracewayClient private constructor(
             dimensions = copyStrings(options.metricDimensions.orEmpty()),
             deferUntilStart = true,
             scheduler = scheduler,
+            gate = gates.of(routes.metrics.url),
         )
         memoryPeaks = MemoryPeaks(metrics, { store }, storageScope = routes.metrics.key)
         recordings.onFailed = { scheduleHealth() }
@@ -1017,6 +1023,7 @@ class TracewayClient private constructor(
             ),
             http = http,
             scheduler = scheduler,
+            gates = gates,
         )
         val external = routes.logs.external || routes.traces.external
         val externalName = if (external) "outbox-${destinationDigest(listOf(routes.logs.key, routes.traces.key))}" else null
@@ -1025,6 +1032,7 @@ class TracewayClient private constructor(
             destinations = mapOf("logs" to routes.logs, "traces" to routes.traces),
             http = http,
             scheduler = scheduler,
+            gates = gates,
         )
         outbox = box
         // Drained too when it is not the live one, so what an earlier run left there for Traceway still goes.
@@ -1035,12 +1043,12 @@ class TracewayClient private constructor(
         Outbox.pruneStale(stateDir, keep = externalName)
         val delay = maxOf(50L, options.exportDelayMs)
 
-        var lx: LogRecordExporter = overrides?.logExporter ?: OtlpLogExporter(routes.logs, box, http, scheduler)
+        var lx: LogRecordExporter = overrides?.logExporter ?: OtlpLogExporter(routes.logs, box, http, scheduler, gates = gates)
         val tracewayLogs = routes.traceway
         if (routes.splitsLogs && tracewayLogs != null && twOutbox != null) {
-            lx = RoutingLogExporter(lx, OtlpLogExporter(tracewayLogs, twOutbox, http, scheduler))
+            lx = RoutingLogExporter(lx, OtlpLogExporter(tracewayLogs, twOutbox, http, scheduler, gates = gates))
         }
-        val sx = overrides?.spanExporter ?: OtlpSpanExporter(routes.traces, box, http, scheduler)
+        val sx = overrides?.spanExporter ?: OtlpSpanExporter(routes.traces, box, http, scheduler, gates = gates)
         logExporter = lx
         spanExporter = sx
         val ls = BatchLogRecordProcessor.builder(lx).setScheduleDelay(delay, TimeUnit.MILLISECONDS).build()
@@ -1933,6 +1941,9 @@ class TracewayClient private constructor(
                 return
             }
             crashing = true
+            // The crash's clip and the session's last seconds are spooled below, whatever the recordings endpoint
+            // answered last.
+            recordings.keepForSpool = true
             // Nothing in flight would survive the process: from here on every export is written to the outbox, when
             // there is one that can keep it. Otherwise what is exported goes out live, and is waited for below.
             val toDisk = keepsOnDisk()
@@ -1982,6 +1993,7 @@ class TracewayClient private constructor(
         } finally {
             // The app's own handler may swallow the crash and keep running.
             crashing = false
+            recordings.keepForSpool = false
             setPersistOnly(false)
             if (interrupted) Thread.currentThread().interrupt()
         }

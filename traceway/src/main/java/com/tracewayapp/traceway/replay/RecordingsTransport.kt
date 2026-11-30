@@ -3,6 +3,7 @@ package com.tracewayapp.traceway.replay
 import com.tracewayapp.traceway.internal.Cancellable
 import com.tracewayapp.traceway.internal.HttpTransport
 import com.tracewayapp.traceway.internal.Json
+import com.tracewayapp.traceway.internal.RefusalGate
 import com.tracewayapp.traceway.internal.Rfc3339
 import com.tracewayapp.traceway.internal.TaskScheduler
 import com.tracewayapp.traceway.internal.gzip
@@ -56,6 +57,12 @@ internal class RecordingSegment(
  * [maxQueuedBytes] too: a device that streams while offline drops its
  * oldest segments.
  *
+ * After a 401, 403 or 404 the transport pauses ([RefusalGate]): what waits
+ * in memory only is given up with the refused batch, and so is what is
+ * handed over during the pause, at once and without a request. A batch
+ * that is in the spool as well waits on, in the spool and here: it is
+ * tried after the pause, or by the next start.
+ *
  * A process about to die writes what waits to [spoolDirectory] ([spool]);
  * the next start sends it ([loadSpooled]). Thread-safe; requests run on
  * the I/O pool.
@@ -69,6 +76,8 @@ internal class RecordingsTransport(
     val maxQueuedBytes: Long = DEFAULT_MAX_QUEUED_BYTES,
     /** Where [spool] keeps batches for the next start; null keeps nothing. */
     private val spoolDirectory: File? = null,
+    /** What is known about a server that refuses [url]. */
+    private val gate: RefusalGate = RefusalGate(),
 ) {
     companion object {
         val DEFAULT_RETRY_DELAYS_MS: List<Long> = listOf(5_000L, 30_000L, 120_000L)
@@ -113,6 +122,13 @@ internal class RecordingsTransport(
 
     val failedSegments: Int get() = synchronized(lock) { failed }
 
+    /**
+     * A process about to die is handing over its last clips and will [spool] them: while true a pause gives up
+     * nothing, so the write to disk is what it is without one. Nothing is posted to a paused endpoint either way.
+     */
+    @Volatile
+    var keepForSpool = false
+
     /** Called (without the transport's lock) after segments were given up: evicted, refused or out of retries. */
     @Volatile
     var onFailed: (() -> Unit)? = null
@@ -134,6 +150,16 @@ internal class RecordingsTransport(
     /** Queues [segments]; with [ifDiscards], only when nothing was discarded since [discards] had that value. */
     fun send(segments: List<RecordingSegment>, ifDiscards: Int? = null) {
         if (segments.isEmpty()) return
+        // The server refused the token or the address a moment ago: the segments are given up as refused ones are.
+        if (!keepForSpool && gate.paused(scheduler.now())) {
+            val counted = synchronized(lock) {
+                val wanted = ifDiscards == null || ifDiscards == generation
+                if (wanted) failed += segments.size
+                wanted
+            }
+            if (counted) failedNow()
+            return
+        }
         var bytes = 0L
         for (s in segments) bytes += s.bytes
         enqueue(Batch(segments, null, segments.size, bytes), ifDiscards)
@@ -210,6 +236,11 @@ internal class RecordingsTransport(
 
     private fun drainNow() {
         while (true) {
+            // The server refused the token or the address a moment ago: what waits would be refused as well.
+            if (gate.paused(scheduler.now())) {
+                if (!keepForSpool) dropUnspooled()
+                return
+            }
             val batch: Batch
             val gen: Int
             synchronized(lock) {
@@ -235,6 +266,26 @@ internal class RecordingsTransport(
                 return
             }
         }
+    }
+
+    /**
+     * Gives up what waits in memory only, counted like a batch the server refused. A batch that is in the spool
+     * too is on disk, which a refusal does not delete: it waits on, and a [discard] still removes it.
+     */
+    private fun dropUnspooled() {
+        var dropped = 0
+        synchronized(lock) {
+            val waiting = queue.iterator()
+            while (waiting.hasNext()) {
+                val batch = waiting.next()
+                if (batch.spoolFile != null) continue
+                waiting.remove()
+                queuedBytes -= batch.bytes
+                dropped += batch.count
+            }
+            failed += dropped
+        }
+        if (dropped > 0) failedNow()
     }
 
     /** Returns null when the batch is done (sent or given up), else how long to wait before retrying. */
@@ -263,6 +314,7 @@ internal class RecordingsTransport(
             null
         }
         val status = response?.status ?: 0
+        gate.answered(status, scheduler.now())
         if (status in 200..299) {
             synchronized(lock) { sent += batch.count }
             return null

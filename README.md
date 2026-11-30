@@ -37,6 +37,7 @@ Error tracking, sessions, wireframe session replay and app performance metrics f
 - Sessions, with the breadcrumb timeline of each one
 - **Any OpenTelemetry backend** — send logs, spans and metrics to an OpenTelemetry Collector, Grafana, Honeycomb or any OTLP/HTTP receiver with `telemetry`, next to Traceway or without it (standalone)
 - Telemetry that failed to send is kept on disk and retried, within bounds (logs and spans: 200 batches, 20 MiB and 24 hours, the oldest dropped first; a replay clip: three more tries, then dropped, with at most 10 MiB of clips waiting); the ring buffer is saved when the app goes to the background, so a session that goes on after the system killed the app still has its breadcrumbs
+- A server that refuses the token or the address (401, 403, 404) is not asked again with every batch: uploads to that endpoint pause for 1 minute, doubling with each further refusal to 30 minutes, and the first upload the server takes ends it. What would have gone up during a pause is dropped; what is on disk (the outbox, where an exception or a crash is written first, and spooled replay clips) stays there, for after the pause or the next start. Logs, traces, metrics and recordings each pause on their own, and logcat says it once
 
 ## Requirements
 

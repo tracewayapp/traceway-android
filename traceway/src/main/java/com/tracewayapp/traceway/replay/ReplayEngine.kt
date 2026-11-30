@@ -293,13 +293,19 @@ internal class ReplayEngine(
     }
 
     fun flush(lookbackMs: Long, exceptionId: String?, sync: Boolean): Boolean {
-        val flushed = synchronized(lock) {
-            if (stopped || !loaded) return false
-            replay.flush(lookbackMs, exceptionId?.takeIf { it.isNotEmpty() }, sync = sync)
+        // A clip for a process about to die is written to disk below, whatever the server answered last.
+        if (sync) recordings.keepForSpool = true
+        try {
+            val flushed = synchronized(lock) {
+                if (stopped || !loaded) return false
+                replay.flush(lookbackMs, exceptionId?.takeIf { it.isNotEmpty() }, sync = sync)
+            }
+            // The process may not live to send it: the clip assembled above is on disk before this returns.
+            if (flushed && sync) recordings.spool()
+            return flushed
+        } finally {
+            if (sync) recordings.keepForSpool = false
         }
-        // The process may not live to send it: the clip assembled above is on disk before this returns.
-        if (flushed && sync) recordings.spool()
-        return flushed
     }
 
     fun setScreenName(name: String?) {

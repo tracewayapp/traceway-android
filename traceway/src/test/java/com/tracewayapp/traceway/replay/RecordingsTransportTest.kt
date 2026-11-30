@@ -149,6 +149,41 @@ class RecordingsTransportTest {
     }
 
     @Test
+    fun aClipOfAProcessAboutToDieIsSpooledWhileTheEndpointIsPausedAndNotPosted() {
+        val spool = tmp.newFolder("recordings")
+        val http = FakeHttp { HttpResponse(401) }
+        val transport = RecordingsTransport(url, "tok", http, scheduler, spoolDirectory = spool)
+        transport.send(listOf(segment("refused")))
+        // A crash during the pause: its clip is handed over and spooled, as without a pause.
+        transport.keepForSpool = true
+        transport.send(listOf(segment("crash")))
+        assertEquals(1, transport.spool())
+        transport.keepForSpool = false
+        assertTrue(transport.flushBlocking(0))
+        assertEquals("no request to the paused endpoint", 1, http.requests.size)
+        assertEquals("the clip is not given up", 1, transport.failedSegments)
+        assertEquals(1, spool.listFiles()!!.size)
+        // Without the spool to write to, it is given up like anything handed over during a pause.
+        val memoryOnly = RecordingsTransport(url, "tok", http, scheduler)
+        memoryOnly.send(listOf(segment("refused")))
+        memoryOnly.keepForSpool = true
+        memoryOnly.send(listOf(segment("crash")))
+        assertEquals(0, memoryOnly.spool())
+        memoryOnly.keepForSpool = false
+        assertTrue(memoryOnly.flushBlocking(0))
+        assertEquals(2, memoryOnly.failedSegments)
+        assertEquals(0, memoryOnly.pending)
+        assertEquals(2, http.requests.size)
+
+        // The app lived on: once the pause is over the spooled clip goes up, and leaves the spool.
+        http.handler = { HttpResponse(200) }
+        scheduler.advance(60_000)
+        assertTrue(transport.flushBlocking(0))
+        assertEquals("crash", segmentsOf(http.requests.last()).single()["exceptionId"])
+        assertEquals(0, spool.listFiles()!!.size)
+    }
+
+    @Test
     fun aSpooledBatchDeliveredInTheSameRunLeavesTheSpool() {
         val spool = tmp.newFolder("recordings")
         var status = 503

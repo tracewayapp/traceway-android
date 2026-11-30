@@ -4,9 +4,11 @@ import com.tracewayapp.traceway.core.OtlpDestination
 import com.tracewayapp.traceway.guarded
 import com.tracewayapp.traceway.internal.Cancellable
 import com.tracewayapp.traceway.internal.HttpTransport
+import com.tracewayapp.traceway.internal.RefusalGates
 import com.tracewayapp.traceway.internal.SdkInfo
 import com.tracewayapp.traceway.internal.TaskScheduler
 import com.tracewayapp.traceway.internal.gzip
+import com.tracewayapp.traceway.internal.isRefusal
 import com.tracewayapp.traceway.internal.isTransientFailure
 import com.tracewayapp.traceway.persistence.Outbox
 import io.opentelemetry.sdk.common.CompletableResultCode
@@ -92,7 +94,9 @@ internal object ServerProblems {
         guarded("server problem") { log(message(url, status)) }
     }
 
-    fun message(url: String, status: Int): String {
+    fun message(url: String, status: Int): String = problem(url, status) + PAUSE
+
+    private fun problem(url: String, status: Int): String {
         val at = url.indexOf("/api/otel/")
         if (at < 0) return "Traceway: the telemetry receiver $url refused a batch (HTTP $status); check TracewayOptions.telemetry"
         val server = url.substring(0, at)
@@ -104,6 +108,9 @@ internal object ServerProblems {
                 "project's Connection page into TracewayOptions(token = …)"
         }
     }
+
+    /** What the SDK does about it ([com.tracewayapp.traceway.internal.RefusalGate]), said with the one warning. */
+    private const val PAUSE = ". Uploads to an address that refuses them pause: for a minute at first, up to 30 minutes while it keeps refusing"
 
     internal fun resetForTest() = warned.set(false)
 }
@@ -126,9 +133,12 @@ internal interface PersistingExporter {
 /**
  * Sends OTLP request bodies of one kind to one destination: live retries
  * ([LIVE_RETRY_DELAYS_MS]) without holding a thread between attempts, a
- * transient failure to the [Outbox], a permanent one dropped. Tracks what
- * is on its way so a flush can wait for it: the batch processor hands a
- * batch over and forgets it.
+ * transient failure to the [Outbox], a permanent one dropped. After a 401,
+ * 403 or 404 the destination's [com.tracewayapp.traceway.internal.RefusalGate]
+ * is paused: the batches between two attempts are dropped with the refused
+ * one, and so is every batch handed over during the pause, at once and
+ * without a request. Tracks what is on its way so a flush can wait for it:
+ * the batch processor hands a batch over and forgets it.
  */
 internal class OtlpSender(
     private val kind: String,
@@ -137,9 +147,11 @@ internal class OtlpSender(
     private val http: HttpTransport,
     private val scheduler: TaskScheduler,
     private val retryDelaysMs: List<Long>,
+    gates: RefusalGates,
 ) {
     private class Waiting(val body: ByteArray, val timer: Cancellable)
 
+    private val gate = gates.of(destination.url)
     private val lock = Any()
     private val inFlight = LinkedHashSet<CompletableResultCode>()
     private val waiting = HashMap<CompletableResultCode, Waiting>()
@@ -182,6 +194,8 @@ internal class OtlpSender(
             attempt(body, gzip(body), 0, result)
             return result
         }
+        // The server refused this destination a moment ago: the batch is dropped as a refused one is, unencoded.
+        if (gate.paused(scheduler.now())) return CompletableResultCode.ofFailure()
         val result = track()
         scheduler.io {
             val body = try {
@@ -208,9 +222,20 @@ internal class OtlpSender(
 
     private fun attempt(body: ByteArray, compressed: ByteArray, n: Int, result: CompletableResultCode) {
         scheduler.io {
+            // Paused since the batch was handed over or tried last: it is not posted, and not kept either. This is
+            // also where a crashing process ends up when the disk did not take the batch.
+            if (gate.paused(scheduler.now())) {
+                result.fail()
+                return@io
+            }
             val status = postOnce(http, destination.url, otlpHeaders(destination), compressed)
+            gate.answered(status, scheduler.now())
             when {
                 status in 200..299 -> result.succeed()
+                isRefusal(status) -> {
+                    dropWaiting()
+                    result.fail()
+                }
                 // Rejected for good: sending it again would fail the same way.
                 !isTransientFailure(status) -> result.fail()
                 n >= retryDelaysMs.size || diskOnly -> complete(result, queue(body))
@@ -234,6 +259,19 @@ internal class OtlpSender(
                     if (persistNow) complete(result, queue(body))
                 }
             }
+        }
+    }
+
+    /** The batches between two attempts would be refused as the one just answered was: they go with it. */
+    private fun dropWaiting() {
+        val dropped = synchronized(lock) {
+            val all = HashMap(waiting)
+            waiting.clear()
+            all
+        }
+        for ((result, w) in dropped) {
+            w.timer.cancel()
+            result.fail()
         }
     }
 
@@ -284,8 +322,10 @@ internal class OtlpLogExporter(
     http: HttpTransport,
     scheduler: TaskScheduler,
     retryDelaysMs: List<Long> = LIVE_RETRY_DELAYS_MS,
+    /** The client's, shared with the [outbox]: what is kept on disk for this destination pauses with it. */
+    gates: RefusalGates = RefusalGates(),
 ) : LogRecordExporter, PersistingExporter {
-    private val sender = OtlpSender(OtlpEncoding.KIND_LOGS, destination, outbox, http, scheduler, retryDelaysMs)
+    private val sender = OtlpSender(OtlpEncoding.KIND_LOGS, destination, outbox, http, scheduler, retryDelaysMs, gates)
 
     override var persistOnly: Boolean
         get() = sender.persistOnly
@@ -316,8 +356,9 @@ internal class OtlpSpanExporter(
     http: HttpTransport,
     scheduler: TaskScheduler,
     retryDelaysMs: List<Long> = LIVE_RETRY_DELAYS_MS,
+    gates: RefusalGates = RefusalGates(),
 ) : SpanExporter, PersistingExporter {
-    private val sender = OtlpSender(OtlpEncoding.KIND_TRACES, destination, outbox, http, scheduler, retryDelaysMs)
+    private val sender = OtlpSender(OtlpEncoding.KIND_TRACES, destination, outbox, http, scheduler, retryDelaysMs, gates)
 
     override var persistOnly: Boolean
         get() = sender.persistOnly
