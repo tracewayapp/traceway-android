@@ -20,12 +20,13 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.max
 
-/** How much of its replay image budget a session has left; asked on any thread. */
+/**
+ * Whether a session's replay image budget has room for a new picture; asked on the main thread. The budget
+ * counts a picture when a clip that carries it is taken for upload ([com.tracewayapp.traceway.replay.CollectionBudget]),
+ * not when it is encoded here.
+ */
 internal interface ImageBudget {
     fun hasRoom(): Boolean
-
-    /** Counts [bytes] of encoded image data; false when they do not fit. */
-    fun admit(bytes: Int): Boolean
 }
 
 /**
@@ -60,8 +61,8 @@ internal interface ImageBudget {
  * [LINGER_MS] (whose styles are off the page) make room, else the one shown
  * longest ago (its style leaves the page; shown again, it is a new
  * picture), and a new session starts the set again ([newSession]).
- * [ImageBudget] bytes per session;
- * past it, new pictures are placeholders. Whether a frame may record pictures
+ * Once a session uploaded its [ImageBudget] of pictures, new ones are
+ * placeholders. Whether a frame may record pictures
  * is decided when it is captured ([beginCapture]): a picture recorded on
  * Wi-Fi stays in that clip.
  */
@@ -89,7 +90,7 @@ internal class WireframeImages(
         @Volatile
         var css: String? = null
 
-        /** Encoding failed, it was too big, or the budget was used up: a placeholder for good. */
+        /** Encoding failed or it was too big: a placeholder for good. */
         @Volatile
         var failed = false
 
@@ -207,7 +208,8 @@ internal class WireframeImages(
         val known = bySource.getOrPut(bitmap) { ArrayList(1) }
         var image = known.firstOrNull { it.generation == generation && it.wPx == tw && it.hPx == th }
         if (image == null) {
-            // A picture already encoded costs nothing more; a new one needs room in the session's budget.
+            // A picture already encoded costs nothing more; a new one is copied and encoded only while the session's
+            // budget has room (what it counts is what was uploaded: encoding uses none of it).
             if (budget?.hasRoom() == false) return null
             if (all.size >= maxImages && !evictLingering() && !evictOldest()) return null
             // Copies are bounded per frame and while the encoder is behind: this picture waits for a later frame.
@@ -328,8 +330,7 @@ internal class WireframeImages(
                 try {
                     val encoded = encoded(copy, alpha, image.wPx, image.hPx)
                         ?: encoded(copy, alpha, max(1, image.wPx / 2), max(1, image.hPx / 2))
-                    val b = budget
-                    if (encoded == null || (b != null && !b.admit(encoded.second.size))) {
+                    if (encoded == null) {
                         image.failed = true
                         return@execute
                     }

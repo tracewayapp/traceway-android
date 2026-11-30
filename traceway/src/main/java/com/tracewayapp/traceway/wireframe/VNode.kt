@@ -1,10 +1,16 @@
 package com.tracewayapp.traceway.wireframe
 
+import com.tracewayapp.traceway.replay.ClipPictures
+
 /**
  * Limit the raster data actually emitted in one independently playable clip. Each picture or
  * glyph has its own rrweb style node. Removing its rule exposes the normal layout placeholder.
+ *
+ * With [pictures], the clip also keeps to the session's image budget: a picture (not a glyph) that
+ * the session has not uploaded yet is emitted only while it fits, and is noted there so that it is
+ * counted when the clip is taken for upload. One that does not fit loses its rule on its own.
  */
-internal class ClipImageBudget {
+internal class ClipImageBudget(private val pictures: ClipPictures? = null) {
     private var remaining = 128 * 1024
     private val included = ArrayList<MutableMap<String, String?>>()
 
@@ -12,6 +18,14 @@ internal class ClipImageBudget {
         val css = attributes["_cssText"] ?: return attributes
         val first = rasterUrl.find(css) ?: return attributes
         val encoded = LinkedHashMap(attributes)
+        if (remaining >= 0 && pictures != null) {
+            val picture = if (css.startsWith(".im.")) pictureRule.find(css) else null
+            if (picture != null && !pictures.take(picture.groupValues[1], encodedBytes(first.groupValues[1])) { encoded["_cssText"] = "" }) {
+                // No room in the session's image budget: the placeholder, and none of the clip's own limit used.
+                encoded["_cssText"] = ""
+                return encoded
+            }
+        }
         if (remaining >= 0) {
             var match: MatchResult? = first
             while (match != null) {
@@ -27,6 +41,8 @@ internal class ClipImageBudget {
             }
             for (previous in included) previous["_cssText"] = ""
             included.clear()
+            // Nothing of this clip leaves the device as a picture: it counts none.
+            pictures?.clear()
         }
         encoded["_cssText"] = ""
         return encoded
@@ -34,6 +50,16 @@ internal class ClipImageBudget {
 
     private companion object {
         val rasterUrl = Regex("""url\((data:image/(?:jpeg|png);base64,[A-Za-z0-9+/=]*)\)""")
+
+        /** The rule of a picture ([WireframeImages]): `.im.p<N>{…}`. A glyph's rule starts with `.ic.`. */
+        val pictureRule = Regex("""^\.im\.(p\d+)\{""")
+
+        /** The bytes a base64 data URL holds: what the picture took when it was encoded. */
+        fun encodedBytes(dataUrl: String): Long {
+            val data = dataUrl.length - dataUrl.indexOf(',') - 1
+            val padding = if (dataUrl.endsWith("==")) 2 else if (dataUrl.endsWith("=")) 1 else 0
+            return data / 4L * 3 - padding
+        }
     }
 }
 

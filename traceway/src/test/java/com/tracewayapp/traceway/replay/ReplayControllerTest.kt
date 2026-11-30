@@ -309,6 +309,64 @@ class ReplayControllerTest {
         assertFalse(b.hasUploaded("s3"))
     }
 
+    /** A source whose every clip shows one picture, [pictureBytes] large, that the session has not uploaded yet. */
+    private class PictureSource(private val pictureBytes: Long) : FakeReplaySource() {
+        val shown = ArrayList<Pair<String, Boolean>>()
+
+        override fun captureRecording(clipId: String, sinceMs: Long?, untilMs: Long?, pictures: ClipPictures?): SessionRecordingPayload? {
+            val name = "p${shown.size}"
+            shown.add(name to (pictures?.take(name, pictureBytes) {} ?: true))
+            return captureRecording(clipId, sinceMs, untilMs)
+        }
+    }
+
+    @Test
+    fun aClipsPicturesAreCountedWhenItIsTakenForUploadAndOnlyThen() {
+        val scheduler = ManualScheduler(ioInline = false)
+        val source = PictureSource(pictureBytes = 40)
+        val c = controller(scheduler, budget = CollectionBudget(maxBytes = 1000, maxImageBytes = 100))
+        fun imageBytes() = c.budget.snapshot("s1")["traceway.replay.image_bytes"]
+        c.attach(source)
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        // A clip cut, and replay switched off before it is assembled: dropped, nothing counted.
+        assertTrue(c.flush(30_000, "e0"))
+        c.apply(Mode.OFF, maxAgeMs = 600_000)
+        scheduler.runIo()
+        assertEquals(listOf("p0" to true), source.shown)
+        assertEquals(0L, imageBytes())
+        assertTrue(segments().isEmpty())
+
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        scheduler.ioInline = true
+        assertTrue(c.flush(30_000, "e1"))
+        assertEquals(40L, imageBytes())
+        scheduler.advance(60_000)
+        assertTrue(c.flush(30_000, "e2"))
+        assertEquals(80L, imageBytes())
+        // No room for a third picture: the clip goes up with a placeholder.
+        scheduler.advance(60_000)
+        assertTrue(c.flush(30_000, "e3"))
+        assertEquals("p3" to false, source.shown.last())
+        assertEquals(80L, imageBytes())
+        c.drainBlocking(1000)
+        assertEquals(listOf("e1", "e2", "e3"), segments().map { it["exceptionId"] })
+    }
+
+    @Test
+    fun aSegmentTheSessionsBytesRefuseCountsNoPicture() {
+        val source = PictureSource(pictureBytes = 40)
+        val c = controller(budget = CollectionBudget(maxBytes = 100, maxImageBytes = 100))
+        c.attach(source)
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        // A segment weighs more than the 100 bytes the session may upload.
+        assertTrue(c.flush(30_000, "e1"))
+        c.drainBlocking(1000)
+        assertEquals(listOf("p0" to true), source.shown)
+        assertTrue(segments().isEmpty())
+        assertEquals(0L, c.budget.snapshot("s1")["traceway.replay.image_bytes"])
+        assertEquals(1L, c.budget.snapshot("s1")["traceway.collection.dropped"])
+    }
+
     @Test
     fun picturesHaveABudgetOfTheirOwnThatOutlivesARestart() {
         val store = StateStore(null)
@@ -317,13 +375,19 @@ class ReplayControllerTest {
         a.onRejected = { rejected.add("segment") }
         assertEquals(4L * 1024 * 1024, CollectionBudget().maxImageBytes)
         assertTrue(a.hasImageRoom("s1"))
-        assertTrue(a.admitImage("s1", 60))
-        assertFalse("past the image budget", a.admitImage("s1", 60))
-        assertTrue(a.admitImage("s1", 40))
+        // A segment that carries three new pictures: the one past the image budget is left out of it, alone.
+        val pictures = a.pictures("s1")
+        val leftOut = ArrayList<String>()
+        assertTrue(pictures.take("p0", 60) { leftOut.add("p0") })
+        assertFalse("past the image budget", pictures.take("p1", 60) { leftOut.add("p1") })
+        assertTrue(pictures.take("p2", 40) { leftOut.add("p2") })
+        assertEquals("nothing is counted before the segment is taken for upload", 0L, a.snapshot("s1")["traceway.replay.image_bytes"])
+        assertTrue(a.hasImageRoom("s1"))
+        // Segment bytes are counted apart.
+        assertTrue(a.admit("s1", 900, pictures = pictures))
+        assertEquals(emptyList<String>(), leftOut)
         assertFalse(a.hasImageRoom("s1"))
         assertEquals(100L, a.snapshot("s1")["traceway.replay.image_bytes"])
-        // Segment bytes are counted apart.
-        assertTrue(a.admit("s1", 900))
         assertTrue(rejected.isEmpty())
         assertFalse(a.admit("s1", 200))
         assertEquals(listOf("segment"), rejected)

@@ -104,7 +104,6 @@ internal class ReplayEngine(
 
     private val imageBudget = object : ImageBudget {
         override fun hasRoom(): Boolean = replay.budget.hasImageRoom(sessionId)
-        override fun admit(bytes: Int): Boolean = replay.budget.admitImage(sessionId, bytes.toLong())
     }
 
     init {

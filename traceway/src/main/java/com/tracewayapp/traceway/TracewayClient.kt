@@ -2452,10 +2452,9 @@ class TracewayClient private constructor(
         override fun observe(record: ObservedRecord) = this@TracewayClient.observe(record)
     }
 
-    /** The session's replay image budget, asked by the wireframe capture on the main thread and its encoder. */
+    /** The session's replay image budget, asked by the wireframe capture on the main thread. */
     private val imageBudget = object : ImageBudget {
         override fun hasRoom(): Boolean = replay.budget.hasImageRoom(liveSessionId)
-        override fun admit(bytes: Int): Boolean = replay.budget.admitImage(liveSessionId, bytes.toLong())
     }
 
     // Only session events carry traceway.session.started_at, as in the browser SDK: the server reads the

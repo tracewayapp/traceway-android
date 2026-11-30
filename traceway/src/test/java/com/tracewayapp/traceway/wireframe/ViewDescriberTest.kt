@@ -382,10 +382,10 @@ class ViewDescriberTest {
             column(a, pipelineImage(a, photo(), 200, 100), pipelineImage(a, photo(color = Color.GREEN), 200, 100))
         }
         s.capture.images.policy = TracewayImagePolicy.ALWAYS
+        // Room for one new picture, then none: the session uploaded its 4 MiB.
         var room = 1
         s.capture.images.budget = object : ImageBudget {
-            override fun hasRoom(): Boolean = room > 0
-            override fun admit(bytes: Int): Boolean = room-- > 0
+            override fun hasRoom(): Boolean = room-- > 0
         }
         val shown = classes(s.settled())
         assertEquals(1, shown.count { it.startsWith("im p") })

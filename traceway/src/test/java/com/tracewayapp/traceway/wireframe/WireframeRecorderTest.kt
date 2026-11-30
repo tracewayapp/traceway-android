@@ -2,6 +2,7 @@ package com.tracewayapp.traceway.wireframe
 
 import com.tracewayapp.traceway.internal.Json
 import com.tracewayapp.traceway.internal.ManualScheduler
+import com.tracewayapp.traceway.replay.ClipPictures
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -82,6 +83,70 @@ class WireframeRecorderTest {
         // The JPEG data URL header is exactly one character longer than the PNG header.
         val oneOver = imageCss(0, secondSize).replace("image/png", "image/jpeg")
         assertFalse(record(oneOver).contains("data:image/"))
+    }
+
+    @Test
+    fun `a clip carries the pictures the session's image budget has room for and notes the new ones`() {
+        val recorder = recorder()
+        val start = scheduler.now()
+        // Four pictures on screen: one the session uploaded before, and three it did not, of 3000, 6000 and 1500 bytes.
+        val styles = arrayOf(imageCss(0, 8000), imageCss(1, 4000), imageCss(2, 8000), imageCss(3, 2000))
+        recorder.push(frame(gallery(*styles)))
+        scheduler.advance(100)
+        recorder.push(frame(gallery(*styles), width = 240f))
+        scheduler.advance(100)
+        val pictures = ClipPictures(counted = setOf("p0"), room = 5000)
+        val clip = recorder.captureRecording("clip", start, scheduler.now(), pictures)!!
+        val encoded = Json.stringify(clip.events)
+        assertTrue("uploaded before: carried again, free", encoded.contains(styles[0]))
+        assertTrue("fits", encoded.contains(styles[1]))
+        assertFalse("6000 bytes do not fit in what is left of 5000", encoded.contains(styles[2]))
+        assertTrue("a smaller one after it still fits", encoded.contains(styles[3]))
+        assertEquals("the new ones and their encoded bytes, each once though both snapshots show them", mapOf("p1" to 3000L, "p3" to 1500L), pictures.new.mapValues { it.value.bytes })
+        // The picture left out is a placeholder; the clip still replays.
+        val mirror = Mirror().apply { play(clip.events) }
+        assertEquals("im p0", mirror.byId.getValue(200).attributes["class"])
+        assertEquals("", mirror.byId.getValue(302).attributes["_cssText"])
+        assertEquals(listOf("***", "Checkout"), mirror.texts())
+        // A clip that is not counted against a session carries them all, as before.
+        assertTrue(Json.stringify(recorder.captureRecording("free", start, scheduler.now())!!.events).contains(styles[2]))
+
+        // Should another clip use the room first, the budget takes this clip's new pictures out again.
+        pictures.new.getValue("p1").leaveOut.forEach { it() }
+        val after = Json.stringify(clip.events)
+        assertFalse(after.contains(styles[1]))
+        assertTrue(after.contains(styles[0]))
+        assertTrue(after.contains(styles[3]))
+    }
+
+    @Test
+    fun `a picture left out for the session's budget uses none of the clip's inline limit and glyphs are not pictures`() {
+        val recorder = recorder()
+        val start = scheduler.now()
+        // 60,000 and 70,000 characters of pictures the session has no room for, then 65,000 it uploaded before, and a glyph.
+        val glyph = ".ic.g0::before{inset:0;background:url(data:image/png;base64," + "A".repeat(4000) + ")}"
+        val styles = arrayOf(imageCss(0, 60_000), imageCss(1, 70_000), imageCss(2, 65_000), glyph)
+        recorder.push(frame(gallery(*styles)))
+        scheduler.advance(100)
+        val pictures = ClipPictures(counted = setOf("p2"), room = 0)
+        val encoded = Json.stringify(recorder.captureRecording("clip", start, scheduler.now(), pictures)!!.events)
+        assertFalse(encoded.contains(styles[0]))
+        assertFalse(encoded.contains(styles[1]))
+        assertTrue("the 128 KiB of one clip are not used by what was left out", encoded.contains(styles[2]))
+        assertTrue("a glyph is not a picture: no budget asked", encoded.contains(glyph))
+        assertTrue(pictures.new.isEmpty())
+    }
+
+    @Test
+    fun `a clip over its inline image limit carries no picture and notes none`() {
+        val recorder = recorder()
+        val start = scheduler.now()
+        recorder.push(frame(gallery(imageCss(0, 70_000), imageCss(1, 70_000))))
+        scheduler.advance(100)
+        val pictures = ClipPictures(counted = emptySet(), room = 4L * 1024 * 1024)
+        val clip = recorder.captureRecording("clip", start, scheduler.now(), pictures)!!
+        assertFalse(Json.stringify(clip.events).contains("data:image/"))
+        assertTrue("nothing left the device as a picture", pictures.new.isEmpty())
     }
 
     @Test

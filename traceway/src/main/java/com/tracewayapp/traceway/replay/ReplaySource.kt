@@ -45,4 +45,13 @@ internal interface ReplaySource {
      * main thread.
      */
     fun captureRecording(clipId: String, sinceMs: Long? = null, untilMs: Long? = null): SessionRecordingPayload?
+
+    /**
+     * [captureRecording] for a clip that counts against a session's image
+     * budget: the clip carries the [pictures] that budget has room for and
+     * notes the new ones in it, and shows a placeholder for the others. A
+     * source without pictures makes the clip as it always does.
+     */
+    fun captureRecording(clipId: String, sinceMs: Long?, untilMs: Long?, pictures: ClipPictures?): SessionRecordingPayload? =
+        captureRecording(clipId, sinceMs, untilMs)
 }
