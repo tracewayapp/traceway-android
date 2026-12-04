@@ -7,7 +7,7 @@ plugins {
     id("com.vanniktech.maven.publish")
 }
 
-val sdkVersion = "2.1.0"
+val sdkVersion = "2.2.0"
 val otelVersion = "1.68.0"
 
 android {
