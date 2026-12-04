@@ -55,7 +55,7 @@ Error tracking, sessions, wireframe session replay and app performance metrics f
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.tracewayapp:traceway:2.1.0")
+    implementation("com.tracewayapp:traceway:2.2.0")
 }
 ```
 

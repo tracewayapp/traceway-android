@@ -1,3 +1,9 @@
+## 2.2.0 — 2026-12-04
+
+- **Session replay is on by default**: `TracewayOptions.screenCapture` now defaults to `true` (from Java, the builder's default too), as replay does in the browser and React Native SDKs. `screenCapture` is a ceiling, so an app that left it unset could never record replay, even under a Data Collection rule that streams every session; such a rule now applies to it. Frames stay on the device: replay leaves it as the clip of a captured exception, or while a capture, trigger or rule streams it. Standalone mode (no token) records nothing.
+- To keep replay off, pass `screenCapture = false` (`.screenCapture(false)` from Java); no rule can turn it back on. An app that runs `TracewayReplay` next to `Traceway.init` passes `screenCapture = false` to `Traceway.init`, or `TracewayReplay.start` returns `false`.
+- The Gradle plugin is unchanged and stays at 2.1.0.
+
 ## 2.1.0 — 2026-11-30
 
 Parity with the browser, Flutter and iOS SDKs: the same API names, wire format and replay architecture. The SDK and its Gradle plugin share the version 2.1.0, and the SDK leaves beta.
