@@ -73,8 +73,10 @@ class TracewayTap(
  * ([apply]) and when to upload a clip ([flush]).
  *
  * One engine per process. It must not run next to a client started with
- * [Traceway.init] and [TracewayOptions.screenCapture]: that client records
- * the screen already, and [start] then returns false.
+ * [Traceway.init] that records the screen ([TracewayOptions.screenCapture],
+ * on by default): that client records the screen already, and [start] then
+ * returns false. An app that starts both passes `screenCapture = false` to
+ * [Traceway.init].
  *
  * Every method is a no-op before [start] and after [stop], may be called
  * from any thread, and never throws into the app.

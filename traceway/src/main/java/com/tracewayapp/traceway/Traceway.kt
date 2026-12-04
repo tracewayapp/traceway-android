@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * class MyApp : Application() {
  *     override fun onCreate() {
  *         super.onCreate()
- *         Traceway.init(this, TracewayOptions(token = "YOUR_TOKEN", screenCapture = true))
+ *         Traceway.init(this, TracewayOptions(token = "YOUR_TOKEN"))
  *     }
  * }
  * ```
