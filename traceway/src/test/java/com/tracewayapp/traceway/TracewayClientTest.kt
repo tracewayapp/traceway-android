@@ -168,7 +168,7 @@ class TracewayClientTest {
 
     @Test
     fun theExceptionRecordCarriesWhatTheServerNeeds() {
-        val client = start()
+        val client = start(TracewayOptions(screenCapture = false))
         client.setAttribute("user.id", "u-1")
         client.captureException(IllegalArgumentException("bad input"))
         client.flush(2000)
@@ -514,8 +514,21 @@ class TracewayClientTest {
 
         TracewayClient.resetForTest()
         logs.reset()
-        start(TracewayOptions(collection = mapOf("replay" to mapOf("images" to "always")))).flush(2000)
+        start(TracewayOptions()).flush(2000)
+        assertEquals("replay is on by default", "wifi", named("session.start").single().attr("traceway.replay.images"))
+
+        TracewayClient.resetForTest()
+        logs.reset()
+        start(TracewayOptions(screenCapture = false, collection = mapOf("replay" to mapOf("images" to "always")))).flush(2000)
         assertEquals("no screen capture, no pictures", "off", named("session.start").single().attr("traceway.replay.images"))
+    }
+
+    @Test
+    fun screenCaptureIsOnByDefault() {
+        assertTrue(TracewayOptions().screenCapture)
+        assertTrue(TracewayOptions.builder().build().screenCapture)
+        assertTrue(TracewayOptions.builder().screenCapture(null).build().screenCapture)
+        assertTrue(start().recordsScreen)
     }
 
     // ---------------------------------------------------------------- network
@@ -793,7 +806,7 @@ class TracewayClientTest {
 
     @Test
     fun theIssueThatFlushesTheBufferReachesTheExporterBeforeItsBreadcrumbs() {
-        val client = start()
+        val client = start(TracewayOptions(screenCapture = false))
         repeat(3) { client.log("breadcrumb $it") }
         client.captureException(IllegalStateException("boom"))
         client.flush(2000)

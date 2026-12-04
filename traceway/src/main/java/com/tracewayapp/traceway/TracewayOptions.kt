@@ -9,19 +9,20 @@ import java.util.regex.Pattern
  * Data Collection rule targets every client.
  *
  * ```kotlin
- * Traceway.init(this, TracewayOptions(token = "YOUR_TOKEN", screenCapture = true))
+ * Traceway.init(this, TracewayOptions(token = "YOUR_TOKEN"))
  * ```
  *
  * From Java, build them with [builder]; a `null` passed for any option, to
  * the builder or the constructor, means its default:
  *
  * ```java
- * Traceway.init(this, TracewayOptions.builder().token("YOUR_TOKEN").screenCapture(true).build());
+ * Traceway.init(this, TracewayOptions.builder().token("YOUR_TOKEN").build());
  * ```
  *
  * The `capture*` flags, [screenCapture], [replayImages] and [sessions] are
  * **ceilings**: remote settings can lower what is collected but never raise
- * it.
+ * it. [screenCapture] is on by default: `screenCapture = false` turns
+ * session replay off, and no rule can turn it back on.
  * [sampleRate], [baselineSampleRate] and [recordAllSessions] are defaults
  * that a rule can change either way.
  */
@@ -63,11 +64,15 @@ data class TracewayOptions @JvmOverloads constructor(
 
     /**
      * Record the screen as a wireframe: the view tree (and Jetpack Compose
-     * semantics) replayed as HTML by the dashboard's rrweb player. The last
-     * frames go up with an exception, and captures stream it. A ceiling for
-     * `replay`.
+     * semantics) replayed as HTML by the dashboard's rrweb player. On by
+     * default. The frames stay on the device until an exception uploads the
+     * last of them as its clip, or a capture, trigger or Data Collection rule
+     * streams the session; nothing else leaves the device.
+     *
+     * A ceiling for `replay`: `false` turns replay off entirely, and no
+     * remote rule can turn it back on.
      */
-    val screenCapture: Boolean = false,
+    val screenCapture: Boolean = true,
 
     /**
      * The most session replay records of the pictures image views show:
@@ -240,7 +245,6 @@ data class TracewayOptions @JvmOverloads constructor(
      * ```java
      * TracewayOptions options = TracewayOptions.builder()
      *     .token(BuildConfig.TRACEWAY_TOKEN)
-     *     .screenCapture(true)
      *     .attributes(Map.of("tier", "gold"))
      *     .build();
      * ```

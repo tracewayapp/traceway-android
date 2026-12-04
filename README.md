@@ -112,7 +112,6 @@ class MyApp : Application() {
             this,
             TracewayOptions(
                 token = BuildConfig.TRACEWAY_TOKEN,
-                screenCapture = true, // wireframe session replay
             ),
         )
     }
@@ -165,7 +164,6 @@ public class MyApp extends Application {
         super.onCreate();
         Traceway.init(this, TracewayOptions.builder()
                 .token(BuildConfig.TRACEWAY_TOKEN)
-                .screenCapture(true)
                 .build());
     }
 }
@@ -335,7 +333,7 @@ The SDK builds its own `SdkLoggerProvider` and `SdkTracerProvider` from the Open
 
 The SDK polls the server over [OpAMP](https://opentelemetry.io/docs/specs/opamp/) (plain HTTP: at start, at the interval the server sets (5 minutes by default, 60 seconds while a capture targets the device), when the app returns to the foreground, and about 2 seconds after `Traceway.setAttribute` or a new session, so a rule targeting an attribute applies soon; the interval goes on while the process is alive in the background) and applies the collection settings you define under **Project → Data Collection** in the dashboard: signal modes and sample rates, buffer sizes, replay settings (`replay.mode`, `replay.sessionSampleRate`, `replay.maskAllInputs`, `replay.images`), extra triggers (for example "flush when `checkout_failed` happens twice in a minute") and on-demand captures of one user or device.
 
-- The `capture*` options, `screenCapture`, `replayImages` and `sessions` are **ceilings**. Remote settings can lower what is collected but never raise it: with `captureNetwork = false` no rule can turn network capture on, and without `screenCapture = true` nothing is recorded. `sampleRate`, `baselineSampleRate` and `recordAllSessions` are defaults: a rule can change them in either direction.
+- The `capture*` options, `screenCapture`, `replayImages` and `sessions` are **ceilings**. Remote settings can lower what is collected but never raise it: with `captureNetwork = false` no rule can turn network capture on, and with `screenCapture = false` no rule, capture or trigger can record replay. `sampleRate`, `baselineSampleRate` and `recordAllSessions` are defaults: a rule can change them in either direction.
 - The last applied settings are cached, so they are in effect from the start of the next launch.
 - Set `remoteConfig = false` to never poll. Standalone (no token) the SDK never polls either.
 
@@ -453,8 +451,10 @@ A navigation record is `browser.navigation` with `url.full`, `navigation.action`
 
 ### Wireframe
 
+Session replay is on by default (`screenCapture` is `true`). The frames stay on the device until an exception uploads the last of them as its clip, or a capture, trigger or Data Collection rule streams the session. Recording still costs capture work on the device when nothing is uploaded. To turn replay off, so that no rule can turn it back on:
+
 ```kotlin
-TracewayOptions(screenCapture = true)
+TracewayOptions(screenCapture = false)
 ```
 
 Instead of pictures of the screen, the SDK records the view tree. When the app drew something (at most `fps` times a second, 5 at most and by default, and not at all while nothing changes) it reads the windows of the app — activities, dialogs and popups — and turns what they show into HTML: boxes with their colors, gradients, borders, corners and shadows, text with its size, weight, color and alignment, clips, fades, transforms and scroll positions, as absolutely positioned elements nested the way Android draws them. What changes from one frame to the next becomes an rrweb mutation, so the dashboard replays the session with the same player as a browser session, taps and swipes included. [`docs/wireframe.md`](docs/wireframe.md) describes the pipeline, the node ids, the stylesheet and what each kind of view becomes.
@@ -478,7 +478,7 @@ The pictures image views show can be recorded into the wireframe instead of plac
 | `wifi` (default) | on an unmetered connection (`ConnectivityManager.isActiveNetworkMetered()` false: Wi-Fi, Ethernet) |
 | `always` | on any connection |
 
-- The lower of the setting and `replayImages` (`ALWAYS` by default) applies, `off` < `wifi` < `always`. Without `screenCapture`, or when the plan's limits turn replay off, there are no pictures. Session events report the policy at the start of the session (`traceway.replay.images`) and the encoded bytes of the pictures the session uploaded (`traceway.replay.image_bytes`).
+- The lower of the setting and `replayImages` (`ALWAYS` by default) applies, `off` < `wifi` < `always`. With `screenCapture = false`, or when the plan's limits turn replay off, there are no pictures. Session events report the policy at the start of the session (`traceway.replay.images`) and the encoded bytes of the pictures the session uploaded (`traceway.replay.image_bytes`).
 - The connection is checked when a frame is captured, following the default network as it changes (Android 7+): a picture recorded on Wi-Fi stays in its clip. A frame captured while pictures are not allowed carries none, the ones recorded a moment earlier included.
 - What is recorded: the bitmap of an `ImageView`'s `BitmapDrawable` (the top bitmap of a layer drawable, as a Glide crossfade shows it) and bitmap backgrounds. Never a screenshot of the window, never anything under a mask. Vector drawables, shapes and animated images keep their usual look (a small icon, 64 dp or less, is recorded as its shape alone: a mask of where it is opaque, without its colors, so a small picture in a drawable class the SDK does not know as a bitmap leaves the device as a silhouette at most, whatever the image policy), and Jetpack Compose images stay placeholders: the semantics tree holds no pixels.
 - Each picture is copied at the size it shows (one pixel per dp, at most 384 pixels on its longest side) and encoded off the main thread as JPEG at quality 0.45; a picture with transparency is always PNG, at most 192 pixels on its longest side, so it never replays as a black box. One larger than 48 KiB at half that size is left out. The first frame shows the placeholder, a later one the picture.
@@ -545,7 +545,7 @@ TracewayReplay.stop()
 
 Every call is a no-op before `start` and after `stop`, may come from any thread, and never throws into the app. The engine keeps its state (the session's segment count, the clips a dying process could not send) under `no_backup/traceway_replay`, one directory per token and server.
 
-Do not combine it with `TracewayOptions(screenCapture = true)`: that client records the screen already, and two recorders would read the screen twice on the main thread and upload it twice. `start` returns `false` then. A client started with `screenCapture = false` and `TracewayReplay` can run side by side.
+Do not combine it with a client that records the screen (`screenCapture`, on by default): that client records the screen already, and two recorders would read the screen twice on the main thread and upload it twice. `start` returns `false` then. A client started with `screenCapture = false` and `TracewayReplay` can run side by side.
 
 ### Views of another toolkit
 
@@ -696,7 +696,7 @@ No Traceway account or token is required. `telemetry` must have a shared `url` o
 | `serviceName` | application id | Sent as `service.name` (`android-app` without an application) |
 | `environment` | — | Sent as `deployment.environment.name` |
 | `attributes` | `{}` | Attributes attached to every record, and usable to target this app from Data Collection rules |
-| `screenCapture` | `false` | Record the screen as a wireframe: the last frames go up with an exception, and captures can stream it. A ceiling for replay |
+| `screenCapture` | `true` | Record the screen as a wireframe: the last frames go up with an exception, and captures can stream it. A ceiling for replay |
 | `replayImages` | `ALWAYS` | The most `replay.images` may allow: `OFF`, `WIFI` or `ALWAYS` (see [Images](#images)) |
 | `fps` | `5` | Most wireframe captures per second (1–5; a higher value is taken as 5). Only a screen something was drawn on is captured, and captures that fall behind lower the rate, down to one a second |
 | `maxBufferFrames` | `150` | Wireframe frames held on the device (at least 2); the upper bound of every clip |
@@ -823,7 +823,7 @@ There is no in-process native signal handler: it would compete with the other na
 - **Logs**: `System.out` / `System.err` lines, and `android.util.Log` calls with the Gradle plugin.
 - **Network**: OkHttp requests, with the interceptor.
 - **Metrics**: the app's performance metrics.
-- **Replay**, with `screenCapture = true`.
+- **Replay**, unless `screenCapture = false`.
 
 ## Platform support
 
@@ -851,6 +851,10 @@ The API has the names of the browser, Flutter and iOS SDKs. Where Android differ
 - **Navigation**: activities and AndroidX fragments are reported without code; Compose Navigation through `Traceway.trackNavigation(navController)` (Flutter has `Traceway.navigatorObserver`, iOS `.tracewayScreen`, which `Modifier.tracewayScreen` mirrors); other routers call `recordNavigation(path, action, from, route)`, positional in that order from Java (Flutter takes them by name).
 - **Requests** are recorded by `TracewayOkHttpInterceptor` on the app's `OkHttpClient`, or with `Traceway.client?.startRequest` / `endRequest` for another HTTP stack; nothing is patched.
 - **Options**: `TracewayOptions` is a Kotlin constructor; pass its parameters by name, or from Java build them with `TracewayOptions.builder()` (a `null` means the default). `proguardUuid`, `propagateTraceHeaderUrlPatterns` and `allProcesses` exist only on Android; `appHangThresholdMs` is in milliseconds.
+
+## Migrating from 2.1
+
+- **Session replay is on by default**: `screenCapture` now defaults to `true`, as replay does in the browser and React Native SDKs. An app that left it unset now records the screen on the device (with a token; standalone mode records nothing), each captured exception uploads its replay clip, and replay is streamed when a capture, trigger or Data Collection rule asks for it. Pass `screenCapture = false` to keep replay off; no rule can turn it back on. An app that runs `TracewayReplay` next to `Traceway.init` passes `screenCapture = false` to `Traceway.init`, or `TracewayReplay.start` returns `false`.
 
 ## Migrating from 1.x
 
