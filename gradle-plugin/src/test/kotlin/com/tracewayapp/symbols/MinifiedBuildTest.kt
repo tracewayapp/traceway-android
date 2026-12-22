@@ -116,4 +116,45 @@ class MinifiedBuildTest {
         val mirrored = File(dir, "build/intermediates/traceway/release/traceway-logcat-rules.pro").readText()
         assertTrue(mirrored, mirrored.contains("com.tracewayapp.traceway.TracewayLogcat"))
     }
+
+    @Test
+    fun autoUploadAttachesToBothAssembleAndBundleRelease() {
+        val sdk = androidSdk()
+        assumeTrue("needs an Android SDK (ANDROID_HOME)", sdk != null)
+        val dir = app(sdk!!)
+        val uploadedBodies = java.util.Collections.synchronizedList(ArrayList<String>())
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/symbols/upload") { ex ->
+            uploadedBodies.add(ex.requestBody.readBytes().toString(Charsets.UTF_8))
+            val resp = "{\"uploaded\":1}".toByteArray()
+            ex.sendResponseHeaders(201, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        server.start()
+        try {
+            val port = server.address.port
+            File(dir, "build.gradle.kts").appendText(
+                """
+                traceway {
+                    uploadToken.set("tok-bundle")
+                    url.set("http://127.0.0.1:$port")
+                    autoUpload.set(true)
+                }
+                """.trimIndent() + "\n",
+            )
+            // Running bundleRelease must finalize with uploadReleaseTracewaySymbols and upload mapping.txt.
+            val result = GradleRunner.create()
+                .withProjectDir(dir)
+                .withPluginClasspath()
+                .withArguments(":bundleRelease", "--stacktrace")
+                .forwardOutput()
+                .build()
+            assertEquals(TaskOutcome.SUCCESS, result.task(":bundleRelease")?.outcome)
+            assertEquals(TaskOutcome.SUCCESS, result.task(":uploadReleaseTracewaySymbols")?.outcome)
+            assertEquals(1, uploadedBodies.size)
+            assertTrue(uploadedBodies.single().contains("filename=\"mapping.txt\""))
+        } finally {
+            server.stop(0)
+        }
+    }
 }

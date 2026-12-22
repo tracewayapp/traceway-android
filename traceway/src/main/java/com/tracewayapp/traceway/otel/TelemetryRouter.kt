@@ -344,8 +344,22 @@ internal class TelemetryRouter(
     }
 
     /** An issue written to disk first is sent from there; the outbox drains it. */
-    private fun persistedAsIssue(data: LogRecordData): Boolean =
-        isIssue(data.eventName) && persistIssue?.invoke(data) { } == true
+    private fun persistedAsIssue(data: LogRecordData): Boolean {
+        if (!isIssue(data.eventName)) return false
+        val persist = persistIssue ?: return false
+        val pending = CompletableResultCode()
+        track(pending)
+        val accepted = try {
+            persist(data) { pending.succeed() }
+        } catch (_: Throwable) {
+            false
+        }
+        if (!accepted) {
+            pending.succeed()
+            return false
+        }
+        return true
+    }
 
     /** [leading]: the record's triggers just ran, and what they flushed has not been exported yet. */
     private fun send(item: TelemetryItem, leading: Boolean = false) {

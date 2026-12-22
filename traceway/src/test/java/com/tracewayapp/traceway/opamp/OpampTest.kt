@@ -201,6 +201,7 @@ class OpampTest {
         ioInline: Boolean = true,
         onRemoteConfig: (RemoteConfig) -> ApplyResult = { ApplyResult.applied() },
         onStopped: ((Int) -> Unit)? = null,
+        onConnected: (() -> Unit)? = null,
         onInstanceUidChange: ((ByteArray) -> Unit)? = null,
         appliedConfigHash: ByteArray? = null,
         headers: Map<String, String> = mapOf("Authorization" to "Bearer tok"),
@@ -221,6 +222,7 @@ class OpampTest {
             describe = describe,
             onRemoteConfig = onRemoteConfig,
             onStopped = onStopped,
+            onConnected = onConnected,
             onInstanceUidChange = onInstanceUidChange,
             appliedConfigHash = appliedConfigHash,
             minPollIntervalMs = minPollIntervalMs,
@@ -815,6 +817,26 @@ class OpampTest {
             c.stop()
             executor.shutdown()
         }
+    }
+
+    @Test
+    fun `onConnected fires only after a valid server response`() {
+        for (code in listOf(0, 401, 403, 404, 429, 503)) {
+            var connected = 0
+            val c = client(onConnected = { connected++ }) { _, _ -> status(code) }
+            c.start()
+            assertEquals("status $code must not trigger onConnected", 0, connected)
+            c.stop()
+        }
+        var connected = 0
+        val c = client(onConnected = { connected++ }) { _, index ->
+            if (index == 0) status(503) else heartbeat(60)
+        }
+        c.start()
+        assertEquals(0, connected)
+        scheduler.advance(30_000)
+        assertEquals(1, connected)
+        c.stop()
     }
 
     @Test

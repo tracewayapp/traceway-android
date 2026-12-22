@@ -16,6 +16,11 @@
 -dontwarn androidx.fragment.**
 -dontwarn androidx.navigation.**
 
+# NavigationCapture checks for AndroidX fragments by name and filters out
+# NavHostFragment containers by class name.
+-keep class androidx.fragment.app.FragmentManager$FragmentLifecycleCallbacks
+-keep class androidx.navigation.fragment.NavHostFragment
+
 # OpenTelemetry's OTLP marshaler reads a resource's entities by reflection:
 # io.opentelemetry.sdk.resources.internal.EntityUtil looks these members up by
 # name (Resource.class.getDeclaredMethod("getEntities"), ...). R8 inlines or

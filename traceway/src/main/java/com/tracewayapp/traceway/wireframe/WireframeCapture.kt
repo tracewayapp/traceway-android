@@ -67,6 +67,7 @@ import com.tracewayapp.traceway.TracewayTextLayout
 import com.tracewayapp.traceway.TracewayViewDescriber
 import com.tracewayapp.traceway.TracewayViewDescribers
 import com.tracewayapp.traceway.guarded
+import java.lang.ref.WeakReference
 import java.util.Arrays
 import java.util.WeakHashMap
 import kotlin.math.max
@@ -1736,7 +1737,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         }
         if (leaf is LayerDrawable && leaf !is RippleDrawable && tint == null && edges(leaf, rec)) return true
         val info = shapes.shape(leaf)
-        if (info.image && leaf is BitmapDrawable) rec.bgBitmap = leaf.bitmap
+        if (info.image && leaf is BitmapDrawable) rec.bgBitmap = leaf.bitmap?.let(::WeakReference)
         rec.bgFill = info.fill
         if (tint != null && leaf is GradientDrawable && info.gradientColors == null) {
             rec.bgFill = withAlpha(tint.getColorForState(v.drawableState, info.fill), (info.fill ushr 24) / 255f)
@@ -1843,7 +1844,8 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         val bw = rec.bgR - rec.bgL
         val bh = rec.bgB - rec.bgT
         if (bw <= 0 || bh <= 0) return
-        val bitmap = rec.bgBitmap
+        val bitmap = rec.bgBitmap?.get()
+        rec.bgBitmap = null
         if (bitmap != null && m == MASK_NONE && images.allowed) {
             val picture = images.lookup(bitmap, bw * inv, bh * inv)
             if (picture != null) {
@@ -2023,6 +2025,8 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             (lineCount == 1 && layout.getLineWidth(0) > layout.width + 1)
         // A cut text is padded with zero-width fillers where the cut is.
         if (ellipsized) shown = withoutFillers(shown)
+        // Cut before it is masked or split into runs, so that a very long text costs the read no more than this.
+        if (shown.length > MAX_TEXT_CHARS) shown = shown.subSequence(0, MAX_TEXT_CHARS)
         val kids = lists.acquire()
         try {
             if (m == MASK_BLUR) {
@@ -2384,7 +2388,7 @@ internal class Rec(@JvmField val id: Int) {
     @JvmField var edgeB = 0
 
     /** The bitmap a bitmap background shows this frame, and whether its picture is drawn by a node of its own. */
-    @JvmField var bgBitmap: android.graphics.Bitmap? = null
+    @JvmField var bgBitmap: WeakReference<android.graphics.Bitmap>? = null
     @JvmField var bgPictured = false
 
     /** What the app's describer said the view paints and clips this frame ([BG_BOX] when it paints); null without one. */

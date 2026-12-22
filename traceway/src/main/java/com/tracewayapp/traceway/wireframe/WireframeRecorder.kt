@@ -104,7 +104,7 @@ internal class WireframeRecorder(
     maxFrames: Int,
     fps: Int = CapturePacer.MAX_FPS,
     private val source: WireframeFrameSource,
-    private val mainThread: MainThread = AndroidMainThread,
+    internal val mainThread: MainThread = AndroidMainThread,
     private val clock: () -> Long = System::currentTimeMillis,
     private val debug: Boolean = false,
     private val log: (String) -> Unit = ::logDebug,
@@ -807,7 +807,7 @@ internal class WireframePointer(val kind: Kind, val x: Float, val y: Float, val 
  * background). Returns the callbacks, to unregister them.
  */
 internal fun WireframeRecorder.attach(application: Application): Application.ActivityLifecycleCallbacks {
-    val callbacks = ForegroundTracker(this, application)
+    val callbacks = ForegroundTracker(this, application, mainThread)
     application.registerActivityLifecycleCallbacks(callbacks)
     return callbacks
 }

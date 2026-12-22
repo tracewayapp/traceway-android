@@ -358,8 +358,11 @@ internal class ViewFrameSource(
 internal class ForegroundTracker(
     private val recorder: WireframeRecorder,
     context: Context,
+    private val mainThread: MainThread = AndroidMainThread,
+    anyShowing: () -> Boolean? = WindowList::anyShowing,
 ) : Application.ActivityLifecycleCallbacks {
     private val started = WeakHashMap<Activity, Boolean>()
+    private var pendingCheck: Cancellable? = null
 
     /**
      * Activities started before the callbacks were registered, which they
@@ -369,7 +372,8 @@ internal class ForegroundTracker(
      * `Application.onCreate` of an activity launch, before any activity
      * started, and the recorder would then never see the app leave.
      */
-    private var startedBefore = WindowList.anyShowing() ?: isVisible(context)
+    private val windowListShowing = anyShowing()
+    private var startedBefore = windowListShowing ?: isVisible(context)
 
     init {
         recorder.setForeground(startedBefore)
@@ -377,23 +381,47 @@ internal class ForegroundTracker(
 
     private fun update() = recorder.setForeground(started.isNotEmpty() || startedBefore)
 
+    private fun cancelPendingCheck() {
+        pendingCheck?.cancel()
+        pendingCheck = null
+    }
+
     // The app's activity lifecycle dispatch runs these: nothing may escape into it.
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) =
         guarded("foreground created") { recorder.addActivity(activity) }
 
     override fun onActivityStarted(activity: Activity) = guarded("foreground started") {
+        cancelPendingCheck()
+        if (windowListShowing == null) startedBefore = false
         started[activity] = true
         recorder.addActivity(activity)
         update()
     }
 
-    override fun onActivityResumed(activity: Activity) {}
+    override fun onActivityResumed(activity: Activity) = guarded("foreground resumed") {
+        cancelPendingCheck()
+        if (windowListShowing == null) startedBefore = false
+        if (started.put(activity, true) == null) {
+            recorder.addActivity(activity)
+            update()
+        }
+    }
 
     override fun onActivityPaused(activity: Activity) {}
 
     override fun onActivityStopped(activity: Activity) = guarded("foreground stopped") {
         if (started.remove(activity) == null) startedBefore = false
-        if (activity.isChangingConfigurations) return@guarded
+        if (activity.isChangingConfigurations) {
+            if (started.isEmpty() && !startedBefore) {
+                cancelPendingCheck()
+                pendingCheck = mainThread.post(CONFIG_CHANGE_DELAY_MS) {
+                    pendingCheck = null
+                    update()
+                }
+            }
+            return@guarded
+        }
+        cancelPendingCheck()
         update()
     }
 
@@ -402,6 +430,8 @@ internal class ForegroundTracker(
     override fun onActivityDestroyed(activity: Activity) = guarded("foreground destroyed") { recorder.removeActivity(activity) }
 
     private companion object {
+        const val CONFIG_CHANGE_DELAY_MS = 1000L
+
         fun isVisible(context: Context): Boolean = try {
             val info = ActivityManager.RunningAppProcessInfo()
             ActivityManager.getMyMemoryState(info)

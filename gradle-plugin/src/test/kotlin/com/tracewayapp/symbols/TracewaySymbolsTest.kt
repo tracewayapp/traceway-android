@@ -146,4 +146,55 @@ class TracewaySymbolsTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun uploadStreamsFilePartsWithExactContentLengthWithoutEagerRead() {
+        val mapping = tmp.newFile("large-mapping.txt").apply {
+            bufferedWriter().use { w ->
+                repeat(20_000) { i -> w.write("com.example.pkg.Class$i -> a.b$i:\n") }
+            }
+        }
+        val filePart = TracewaySymbols.filePart("files", mapping, "text/plain")
+        assertEquals("filePart must not eagerly load file bytes into RAM", null, filePart.bytes)
+        assertEquals(mapping, filePart.file)
+
+        var capContentLength: String? = null
+        var capTransferEncoding: String? = null
+        var capBodySize = 0L
+        var capBodyHead = ""
+        var capBodyTail = ""
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/symbols/upload") { ex ->
+            capContentLength = ex.requestHeaders.getFirst("Content-Length")
+            capTransferEncoding = ex.requestHeaders.getFirst("Transfer-Encoding")
+            val body = ex.requestBody.readBytes()
+            capBodySize = body.size.toLong()
+            capBodyHead = body.copyOfRange(0, minOf(512, body.size)).toString(Charsets.UTF_8)
+            capBodyTail = body.copyOfRange(maxOf(0, body.size - 256), body.size).toString(Charsets.UTF_8)
+            val resp = "{\"uploaded\":1}".toByteArray()
+            ex.sendResponseHeaders(201, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        server.start()
+        try {
+            val port = server.address.port
+            val result = TracewaySymbols.upload(
+                "http://127.0.0.1:$port/api/symbols/upload",
+                "tok123",
+                listOf(
+                    TracewaySymbols.textPart("proguard_uuid", "6a8cb813-45f6-3652-ad33-778fd1eab196"),
+                    filePart,
+                ),
+            )
+            assertEquals(201, result.status)
+            assertEquals("fixed-length streaming mode sends exact Content-Length", capBodySize.toString(), capContentLength)
+            assertEquals(null, capTransferEncoding)
+            assertTrue(capBodyHead.contains("name=\"files\"; filename=\"large-mapping.txt\""))
+            assertTrue(capBodyHead.contains("com.example.pkg.Class0 -> a.b0:"))
+            assertTrue(capBodyTail.contains("com.example.pkg.Class19999 -> a.b19999:"))
+        } finally {
+            server.stop(0)
+        }
+    }
 }

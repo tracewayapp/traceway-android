@@ -91,7 +91,8 @@ class TracewaySymbolsPlugin : Plugin<Project> {
             }
 
             if (ext.autoUpload.getOrElse(false)) {
-                project.tasks.matching { it.name == "assemble$cap" }.configureEach { it.finalizedBy(task) }
+                project.tasks.matching { it.name == "assemble$cap" || it.name == "bundle$cap" }
+                    .configureEach { it.finalizedBy(task) }
             }
 
             val logcat = ext.logcat

@@ -278,7 +278,7 @@ internal fun flushBatchQueue(timeoutMs: Long, request: () -> CompletableResultCo
     first.join(remaining(), TimeUnit.NANOSECONDS)
     while (remaining() > 0 && !Thread.currentThread().isInterrupted) {
         val next = request()
-        if (next !== first) {
+        if (next !== first || next === CompletableResultCode.ofSuccess() || next === CompletableResultCode.ofFailure()) {
             next.join(remaining(), TimeUnit.NANOSECONDS)
             return
         }
@@ -372,11 +372,13 @@ class TracewayClient private constructor(
     private var lastErrorMs = 0L
     private var suppressedErrors = 0
 
+    @Volatile
     private var store = StateStore(null)
     private var outbox: Outbox? = null
     private var tracewayOutbox: Outbox? = null
     private var splitsLogs = false
     private var persisted: BufferPersistence? = null
+    @Volatile
     private var sessions: SessionManager? = null
     private var router: TelemetryRouter? = null
     private var logSink: LogRecordProcessor? = null
@@ -390,6 +392,7 @@ class TracewayClient private constructor(
     @Volatile
     private var otelTracer: Tracer? = null
     private var opamp: OpampHttpClient? = null
+    @Volatile
     private var instanceUid = ByteArray(16)
     private var screenRecorder: ReplaySource? = null
     private var flushTimer: Cancellable? = null
@@ -543,11 +546,11 @@ class TracewayClient private constructor(
         )
         metrics = MetricsRecorder(
             control = control,
-            sessionId = { sessions?.currentId },
-            installationId = { Ids.bytesToUuid(instanceUid) },
+            sessionId = { synchronized(lock) { sessions?.currentId } },
+            installationId = { synchronized(lock) { Ids.bytesToUuid(instanceUid) } },
             resource = { synchronized(lock) { HashMap(resourceAttributes) } },
             send = { body -> postMetrics(body) },
-            store = { store },
+            store = { synchronized(lock) { store } },
             storageScope = routes.metrics.key,
             scopeName = SdkInfo.NAME,
             scopeVersion = SdkInfo.VERSION,
@@ -556,7 +559,7 @@ class TracewayClient private constructor(
             scheduler = scheduler,
             gate = gates.of(routes.metrics.url),
         )
-        memoryPeaks = MemoryPeaks(metrics, { store }, storageScope = routes.metrics.key)
+        memoryPeaks = MemoryPeaks(metrics, { synchronized(lock) { store } }, storageScope = routes.metrics.key)
         recordings.onFailed = { scheduleHealth() }
         replay.budget.onRejected = { scheduleHealth() }
         control.onChange { onSettingsChanged(it) }
@@ -866,11 +869,20 @@ class TracewayClient private constructor(
                 appliedConfigHash = appliedHash,
                 onInstanceUidChange = { newUid ->
                     synchronized(lock) {
+                        val uuid = Ids.bytesToUuid(newUid)
                         instanceUid = newUid
-                        store.set("instanceUid", Ids.bytesToUuid(newUid))
+                        resourceAttributes["service.instance.id"] = uuid
+                        store.set("instanceUid", uuid)
                     }
                 },
-                onStopped = { code -> debugLog("remote config stopped (HTTP $code)") },
+                onStopped = { code ->
+                    debugLog("remote config stopped (HTTP $code)")
+                    // OpAMP unsupported (not an auth rejection): confirm captures from local config.
+                    if (code == 404 || code == 405 || code == 501) {
+                        synchronized(lock) { confirmCaptures() }
+                    }
+                },
+                onConnected = { synchronized(lock) { confirmCaptures() } },
                 http = http,
                 scheduler = scheduler,
                 minPollIntervalMs = overrides?.opampMinPollIntervalMs ?: 30_000L,
@@ -887,7 +899,6 @@ class TracewayClient private constructor(
             synchronized(lock) { confirmCaptures() }
         } else {
             o.start()
-            o.poll { synchronized(lock) { confirmCaptures() } }
         }
         outbox?.schedule(2000)
         tracewayOutbox?.schedule(2000)
@@ -2798,7 +2809,8 @@ class TracewayClient private constructor(
         replay.apply(
             control.replayMode,
             maxAgeMs = settings.bufferMaxAgeMs,
-            sessionSampled = session != null && Ids.unitHash(session) < settings.replaySessionSampleRate,
+            sessionSampled = control.hasReplayOverride ||
+                (session != null && Ids.unitHash(session) < settings.replaySessionSampleRate),
             maskAllInputs = settings.replayMaskAllInputs,
             images = settings.replayImages,
         )

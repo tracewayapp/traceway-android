@@ -56,6 +56,7 @@ internal class SessionManager(
         private const val STORE_KEY = "session"
     }
 
+    @Volatile
     private var session: SessionInfo? = null
     private var saved: Map<String, Any?>? = null
     private var lastActivityMs = 0L

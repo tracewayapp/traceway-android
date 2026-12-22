@@ -94,6 +94,10 @@ internal class ControlState(
         return base != Mode.OFF || (override.includeOff && defaults.signal(signal).mode != Mode.OFF)
     }
 
+    /** Whether an active override (dashboard capture or trigger) explicitly asked to stream replay. */
+    val hasReplayOverride: Boolean
+        get() = effective.enabled && activeOverrides().any { it.replay }
+
     val replayMode: Mode
         get() {
             if (!effective.enabled) return Mode.OFF

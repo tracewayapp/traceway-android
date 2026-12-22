@@ -577,4 +577,30 @@ class ViewDescriberTest {
         assertFalse(style, style.contains("box-shadow"))
         assertNull(s.capture.lastError)
     }
+
+    @Test
+    fun drawnTextCapsVeryLongSpannedAndMaskedTextAtMaxTextChars() {
+        TracewayReplay.viewDescriber = describer
+        val huge = "a".repeat(WireframeCapture.MAX_TEXT_CHARS + 5_000)
+        val rich = SpannableString(huge).apply {
+            setSpan(ForegroundColorSpan(Color.RED), 0, 100, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(ForegroundColorSpan(Color.BLUE), WireframeCapture.MAX_TEXT_CHARS, huge.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val s = RealScreen.open { a ->
+            column(
+                a,
+                sized(DrawnTextView(a, layoutOf(rich), 0f, 0f), 300, 60),
+                FrameLayout(a).apply {
+                    tracewayMask = TracewayMaskMode.blur()
+                    addView(sized(DrawnTextView(a, layoutOf(huge), 0f, 0f), 300, 60))
+                },
+            )
+        }
+        val screen = s.screen()
+        val allTexts = texts(screen)
+        val unmaskedLen = allTexts.filter { it.startsWith("a") }.sumOf { it.length }
+        val maskedLen = allTexts.filter { it.startsWith("*") }.sumOf { it.length }
+        assertEquals(WireframeCapture.MAX_TEXT_CHARS, unmaskedLen)
+        assertEquals(WireframeCapture.MAX_TEXT_CHARS, maskedLen)
+    }
 }

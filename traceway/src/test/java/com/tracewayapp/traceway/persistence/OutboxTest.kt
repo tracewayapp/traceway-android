@@ -219,6 +219,38 @@ class OutboxTest {
     }
 
     @Test
+    fun drainBlockingSendsBatchesAddedWhileAnEarlierDrainIsInFlight() {
+        val dir = tmp.newFolder("outbox")
+        val scheduler = ExecutorScheduler()
+        try {
+            val firstStarted = CountDownLatch(1)
+            val releaseFirst = CountDownLatch(1)
+            val http = FakeHttp { request ->
+                if (Otlp.logs(request.plain).any { it.body == "first" }) {
+                    firstStarted.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                }
+                HttpResponse(200)
+            }
+            val outbox = Outbox(dir, destinations(), http, scheduler).apply { claim() }
+            assertTrue(outbox.add("logs", OtlpEncoding.logsRequest(listOf(TestLog("first")))))
+            outbox.drain()
+            assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
+            // Added after the first drain already snapshotted files().
+            assertTrue(outbox.add("logs", OtlpEncoding.logsRequest(listOf(TestLog("second")))))
+            releaseFirst.countDown()
+            assertTrue(outbox.drainBlocking(5000))
+            assertEquals(0, outbox.size)
+            assertEquals(
+                listOf("first", "second"),
+                http.requests.map { Otlp.logs(it.plain).single().body },
+            )
+        } finally {
+            scheduler.shutdown()
+        }
+    }
+
+    @Test
     fun queuesOfReceiversNoLongerConfiguredAreRemoved() {
         val state = tmp.newFolder("state")
         val stale = File(state, "outbox-0badc0de").apply { mkdirs() }

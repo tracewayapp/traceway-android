@@ -426,6 +426,54 @@ class TracewayReplayTest {
     }
 
     @Test
+    fun stopSnapshotsLastSegmentBeforePushBlankCanEvictOldestFrame() {
+        val asyncScheduler = ManualScheduler(nowMs = scheduler.now(), ioInline = false)
+        val fakeFrameSource = com.tracewayapp.traceway.wireframe.FakeSource()
+        val recorder = com.tracewayapp.traceway.wireframe.WireframeRecorder(
+            maxFrames = 2,
+            fps = 10,
+            source = fakeFrameSource,
+            mainThread = com.tracewayapp.traceway.wireframe.ManualMainThread(asyncScheduler),
+            clock = asyncScheduler::now,
+        )
+        val engine = com.tracewayapp.traceway.replay.ReplayEngine(
+            recordingsUrl = recordingsUrl,
+            token = "tok",
+            fps = 10,
+            maxBufferFrames = 2,
+            debug = false,
+            scheduler = asyncScheduler,
+            http = http,
+            directory = null,
+        )
+        engine.attach(recorder)
+        engine.setSession("s-ring")
+        engine.apply(com.tracewayapp.traceway.core.Mode.STREAM, 600_000L, true, true, TracewayImagePolicy.OFF)
+        asyncScheduler.runIo()
+
+        // Fill the 2-frame ring completely: frame 0 ("first-screen") and frame 1 ("second-screen").
+        val rows = com.tracewayapp.traceway.wireframe.RowScreens()
+        fakeFrameSource.screen = rows.screen(0)
+        asyncScheduler.advance(1000)
+        fakeFrameSource.draw()
+        asyncScheduler.advance(1000)
+        fakeFrameSource.screen = rows.screen(1)
+        fakeFrameSource.draw()
+        asyncScheduler.advance(1000)
+        assertEquals(2, recorder.bufferedFrameCount)
+
+        // stop() must snapshot the last segment BEFORE recorder.stop() calls pushBlank() and evicts frame 0.
+        engine.stop()
+        asyncScheduler.runIo()
+
+        val uploaded = segments()
+        assertEquals(1, uploaded.size)
+        val eventsText = uploaded.single()["events"].toString()
+        assertTrue("first frame must not be evicted before snapshot: $eventsText", eventsText.contains("row 0"))
+        assertTrue("second frame must be present: $eventsText", eventsText.contains("row 1"))
+    }
+
+    @Test
     fun whatStopCannotSendWaitsOnDiskForTheNextStart() {
         val dir = tmp.newFolder("state")
         http.handler = { com.tracewayapp.traceway.internal.HttpResponse(0) }

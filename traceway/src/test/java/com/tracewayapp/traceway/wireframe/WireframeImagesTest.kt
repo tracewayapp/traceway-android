@@ -667,4 +667,21 @@ class WireframeImagesTest {
         s.policy(TracewayImagePolicy.WIFI, unmetered = false)
         assertTrue(pictureStyles(s.screen()).isEmpty())
     }
+
+    @Test
+    fun captureDoesNotRetainStrongReferenceToBackgroundBitmap() {
+        lateinit var bgView: View
+        val bmp = photo(100, 100)
+        val s = RealScreen.open { a ->
+            bgView = View(a).apply {
+                background = android.graphics.drawable.BitmapDrawable(a.resources, bmp)
+                layoutParams = LinearLayout.LayoutParams(100, 100)
+            }
+            column(a, bgView)
+        }.policy(TracewayImagePolicy.OFF)
+        s.screen()
+        // Even while bgView is still alive in recs, Rec.bgBitmap must not retain a strong ref to bmp.
+        val rec = s.capture.rec(bgView)
+        assertNull("bgBitmap is cleared after capture", rec.bgBitmap)
+    }
 }

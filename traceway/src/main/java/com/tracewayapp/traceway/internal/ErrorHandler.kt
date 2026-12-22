@@ -58,10 +58,13 @@ internal class ErrorHandler(
             val interrupted = Thread.interrupted()
             try {
                 // A second thread crashing meanwhile waits (bounded) rather than ending the process while the first
-                // one is still writing; then it is reported too.
+                // one is still writing; if the first is still running after the wait, skip reporting instead of
+                // running onCrash concurrently.
                 locked = handling.tryLock(concurrentWaitMs, TimeUnit.MILLISECONDS)
-                inside.set(true)
-                onCrash(thread, error)
+                if (locked) {
+                    inside.set(true)
+                    onCrash(thread, error)
+                }
             } catch (_: Throwable) {
                 // Never swallow the crash because of our own bug (or an interrupt while waiting).
             } finally {

@@ -230,4 +230,134 @@ class AppHangsTest {
         runLater()
         assertEquals(listOf(2500L), reported.map { it.blockedMs })
     }
+
+    @Test
+    fun probeRunningDuringStalledDeliveryDoesNotOrphanPendingHang() {
+        val main = ArrayDeque<Runnable>()
+        val inStalled = java.util.concurrent.CountDownLatch(1)
+        val allowStalledFinish = java.util.concurrent.CountDownLatch(1)
+        val h = hangs(mainStack = {
+            inStalled.countDown()
+            allowStalledFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            stackReads++
+            stack
+        })
+        var now = 0L
+        val tickTasks = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+        val watchdog = HangWatchdog(
+            clock = { now },
+            postToMain = { main.add(it); true },
+            schedule = { _, task ->
+                tickTasks.add(task)
+                com.tracewayapp.traceway.internal.Cancellable {}
+            },
+            thresholdMs = 2000,
+            intervalMs = 500,
+            onHang = {},
+            listener = h,
+        )
+        watchdog.start()
+        val probe = main.removeFirst()
+        now = 2500L
+        val tick = tickTasks.take()
+        val timerThread = Thread { tick() }
+        timerThread.start()
+        assertTrue(inStalled.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // Main thread unblocks while timer thread is inside listener.stalled():
+        // ran() must not block on stalled() and must not orphan pending/file.
+        now = 2600L
+        probe.run()
+        allowStalledFinish.countDown()
+        timerThread.join(5000)
+        assertFalse(timerThread.isAlive)
+        runLater()
+        assertEquals(listOf(2600L), reported.map { it.blockedMs })
+        assertTrue("file must be deleted after hang ended", files().isEmpty())
+    }
+
+    @Test
+    fun probeRunningBeforeStalledStartsSkipsStalledAndLeavesNoOrphanFile() {
+        val main = ArrayDeque<Runnable>()
+        val inExcused = java.util.concurrent.CountDownLatch(1)
+        val allowExcusedFinish = java.util.concurrent.CountDownLatch(1)
+        val h = hangs()
+        var now = 0L
+        val tickTasks = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+        val watchdog = HangWatchdog(
+            clock = { now },
+            postToMain = { main.add(it); true },
+            schedule = { _, task ->
+                tickTasks.add(task)
+                com.tracewayapp.traceway.internal.Cancellable {}
+            },
+            thresholdMs = 2000,
+            intervalMs = 500,
+            excused = {
+                if (Thread.currentThread().name == "watchdog-timer") {
+                    inExcused.countDown()
+                    allowExcusedFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                false
+            },
+            onHang = {},
+            listener = h,
+        )
+        watchdog.start()
+        val probe = main.removeFirst()
+        now = 2500L
+        val tick = tickTasks.take()
+        val timerThread = Thread({ tick() }, "watchdog-timer")
+        timerThread.start()
+        assertTrue(inExcused.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // Main thread runs probe while tick() already grabbed waiting but before listener.stalled().
+        now = 2600L
+        probe.run()
+        allowExcusedFinish.countDown()
+        timerThread.join(5000)
+        assertFalse(timerThread.isAlive)
+        runLater()
+        assertEquals("stalled must not run after probe already completed", 0, stackReads)
+        assertTrue(reported.isEmpty())
+        assertTrue("no orphaned hang file on disk", files().isEmpty())
+    }
+
+    @Test
+    fun stopDuringStalledDeliveryCleansUpPendingHangAndFile() {
+        val main = ArrayDeque<Runnable>()
+        val inStalled = java.util.concurrent.CountDownLatch(1)
+        val allowStalledFinish = java.util.concurrent.CountDownLatch(1)
+        val h = hangs(mainStack = {
+            inStalled.countDown()
+            allowStalledFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            stackReads++
+            stack
+        })
+        var now = 0L
+        val tickTasks = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+        val watchdog = HangWatchdog(
+            clock = { now },
+            postToMain = { main.add(it); true },
+            schedule = { _, task ->
+                tickTasks.add(task)
+                com.tracewayapp.traceway.internal.Cancellable {}
+            },
+            thresholdMs = 2000,
+            intervalMs = 500,
+            onHang = {},
+            listener = h,
+        )
+        watchdog.start()
+        now = 2500L
+        val tick = tickTasks.take()
+        val timerThread = Thread { tick() }
+        timerThread.start()
+        assertTrue(inStalled.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        watchdog.stop()
+        allowStalledFinish.countDown()
+        timerThread.join(5000)
+        assertFalse(timerThread.isAlive)
+        runLater()
+        assertTrue("stopped hang must not be reported", reported.isEmpty())
+        assertTrue("file must be deleted after stop", files().isEmpty())
+    }
 }

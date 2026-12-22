@@ -2057,4 +2057,177 @@ class TracewayClientTest {
         assertFalse(io.opentelemetry.api.GlobalOpenTelemetry.get().getTracer("app").spanBuilder("x").startSpan().spanContext.isValid)
         io.opentelemetry.api.GlobalOpenTelemetry.resetForTest()
     }
+
+    @Test
+    fun asyncPersistedIssuesAreNeverDroppedByImmediateFlushOrShutdown() {
+        val dir = tmp.newFolder("state-async-issue")
+        val realScheduler = ExecutorScheduler()
+        val postedBodies = java.util.Collections.synchronizedList(ArrayList<String>())
+        val asyncHttp = FakeHttp { request ->
+            if (request.url == LOGS_URL) {
+                for (r in Otlp.logs(request.plain)) {
+                    r.body?.let { postedBodies.add(it) }
+                    if (r.eventName == "exception") postedBodies.add("exception:" + r.attributes["exception.message"])
+                }
+            }
+            HttpResponse(200)
+        }
+        try {
+            val client = TracewayClient.initializeForTest(
+                CONNECTION,
+                TracewayOptions(remoteConfig = false, screenCapture = false),
+                TracewayTestOverrides(
+                    http = asyncHttp,
+                    scheduler = realScheduler,
+                    stateDirectory = dir,
+                ),
+            )
+            // Delay disk thread slightly so captureMessage's async persist is guaranteed not done before flush().
+            val gate = java.util.concurrent.CountDownLatch(1)
+            realScheduler.disk { gate.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            client.captureMessage("hello-flush")
+            Thread {
+                Thread.sleep(30)
+                gate.countDown()
+            }.start()
+            client.flush(5000)
+            assertTrue("flush waited for async disk persistence + outbox drain: $postedBodies", "hello-flush" in postedBodies)
+
+            // Now test immediate shutdown() with a blocked disk task before captureException.
+            val shutdownGate = java.util.concurrent.CountDownLatch(1)
+            realScheduler.disk { shutdownGate.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            client.captureException(IllegalStateException("boom-shutdown"))
+            Thread {
+                Thread.sleep(30)
+                shutdownGate.countDown()
+            }.start()
+            client.shutdown(5000)
+            assertTrue(
+                "shutdown waited for async disk persistence + outbox drain: $postedBodies",
+                "exception:boom-shutdown" in postedBodies,
+            )
+        } finally {
+            TracewayClient.resetForTest()
+            realScheduler.shutdown()
+        }
+    }
+
+    @Test
+    fun replaySessionSampleRateZeroDoesNotSuppressDashboardCaptureOrTriggerReplay() {
+        val until = com.tracewayapp.traceway.internal.Rfc3339.format(scheduler.now() + 60 * 60_000L)
+        val source = FakeReplaySource()
+        remoteDocument = """{"replay":{"mode":"stream","sessionSampleRate":0.0},"captures":[{"id":"cap-r1","until":"$until","lookbackSeconds":0,"signals":["*"],"replay":true}]}"""
+        val client = start(TracewayOptions(screenCapture = true))
+        client.setReplaySource(source)
+        scheduler.advance(10_000)
+        client.flush(2000)
+        assertTrue(
+            "dashboard capture with replay=true must stream even when sessionSampleRate=0",
+            uploadedSegments().isNotEmpty(),
+        )
+
+        // Now test trigger startReplay with sessionSampleRate=0.0.
+        client.shutdown(2000)
+        http.clear()
+        val triggerSource = FakeReplaySource()
+        val client2 = start(
+            TracewayOptions(
+                screenCapture = true,
+                remoteConfig = false,
+                collection = mapOf(
+                    "replay" to mapOf("mode" to "buffer", "sessionSampleRate" to 0.0),
+                    "triggers" to listOf(
+                        mapOf(
+                            "id" to "start-replay-trigger",
+                            "steps" to listOf(mapOf("match" to mapOf("key" to "event.name", "op" to "eq", "value" to "vip_checkout"))),
+                            "actions" to listOf(mapOf("type" to "startReplay", "durationSeconds" to 60)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        client2.setReplaySource(triggerSource)
+        client2.track("vip_checkout")
+        scheduler.advance(10_000)
+        client2.flush(2000)
+        assertTrue(
+            "trigger startReplay must stream even when sessionSampleRate=0",
+            uploadedSegments().isNotEmpty(),
+        )
+    }
+
+    @Test
+    fun cachedCapturesAreNotConfirmedWhenInitialOpampPollFailsAndConfirmOnLaterSuccess() {
+        val dir = tmp.newFolder("state-cached-capture")
+        val until = com.tracewayapp.traceway.internal.Rfc3339.format(scheduler.now() + 60 * 60_000L)
+        // First run caches a config with a dashboard capture, then shuts down after a clean run.
+        // Pre-populate state.json with a cached config holding a capture not yet marked done.
+        val cachedDoc = """{"schemaVersion":1,"captures":[{"id":"cap-cached","until":"$until","lookbackSeconds":600,"signals":["*"]}]}"""
+        val hashHex = com.tracewayapp.traceway.core.Ids.bytesToHex(
+            MessageDigest.getInstance("SHA-256").digest(cachedDoc.toByteArray()),
+        )
+        File(dir, "state.json").writeText(
+            Json.stringify(
+                mapOf(
+                    "config" to mapOf("hash" to hashHex, "body" to cachedDoc),
+                ),
+            ),
+        )
+
+        // Test offline (0), 503, 401, 403 — none of them may confirm the cached capture.
+        for (failCode in listOf(0, 503, 401, 403)) {
+            logs.reset()
+            opampStatus = failCode
+            val c = start(stateDir = dir)
+            c.flush(2000)
+            assertTrue(
+                "status $failCode must NOT confirm cached captures, got ${named("traceway.capture.started")}",
+                named("traceway.capture.started").isEmpty(),
+            )
+            c.shutdown(2000)
+        }
+
+        // Now start with 503 (unconfirmed), then recover to 200 on the retry poll -> cached capture confirms & runs!
+        logs.reset()
+        opampStatus = 503
+        remoteDocument = cachedDoc
+        val c = start(stateDir = dir)
+        c.flush(2000)
+        assertTrue(named("traceway.capture.started").isEmpty())
+
+        opampStatus = 200
+        scheduler.advance(30_000)
+        c.flush(2000)
+        assertEquals(listOf("cap-cached"), named("traceway.capture.started").map { it.attr("traceway.capture.id") })
+    }
+
+    @Test
+    fun opampNewInstanceUidUpdatesResourceServiceInstanceId() {
+        val newUid = ByteArray(16) { (0x10 + it).toByte() }
+        val expectedUuid = com.tracewayapp.traceway.core.Ids.bytesToUuid(newUid)
+        val doc = """{"triggers":[{"id":"match-uid","steps":[{"match":{"all":[{"key":"event.name","op":"eq","value":"check_uid"},{"key":"resource.service.instance.id","op":"eq","value":"$expectedUuid"}]}}],"actions":[{"type":"emit","eventName":"uid_matched"}]}]}"""
+        http.handler = { request ->
+            if (request.url == OPAMP_URL) {
+                val cfg = RemoteConfig().apply {
+                    configMap["traceway"] = AgentConfigObject(doc.toByteArray(), "application/json")
+                    configHash = MessageDigest.getInstance("SHA-256").digest(doc.toByteArray())
+                }
+                HttpResponse(
+                    200,
+                    body = encodeServerToAgent(
+                        newInstanceUid = newUid,
+                        remoteConfig = cfg,
+                        heartbeatIntervalSeconds = 300,
+                    ),
+                )
+            } else {
+                HttpResponse(200)
+            }
+        }
+        val client = start(TracewayOptions(collection = mapOf("signals" to mapOf("custom" to mapOf("mode" to "stream")))))
+        assertEquals(expectedUuid, client.getInstanceId())
+        client.track("check_uid")
+        client.flush(2000)
+        assertEquals(1, named("uid_matched").size)
+    }
 }

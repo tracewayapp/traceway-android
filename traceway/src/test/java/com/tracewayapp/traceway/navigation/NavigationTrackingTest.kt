@@ -165,4 +165,19 @@ class NavigationTrackingTest {
             navigations(client),
         )
     }
+
+    @Test
+    fun consumerRulesKeepFragmentNavigationReflectionTargets() {
+        val rules = java.io.File("consumer-rules.pro").takeIf { it.isFile }
+            ?: java.io.File("traceway/consumer-rules.pro")
+        val text = rules.readText()
+        org.junit.Assert.assertTrue(
+            text,
+            text.contains("-keep class androidx.fragment.app.FragmentManager\$FragmentLifecycleCallbacks"),
+        )
+        org.junit.Assert.assertTrue(
+            text,
+            text.contains("-keep class androidx.navigation.fragment.NavHostFragment"),
+        )
+    }
 }

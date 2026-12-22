@@ -346,7 +346,7 @@ internal class ReplayEngine(
     fun stop() {
         synchronized(lock) {
             if (stopped) return
-            guarded("replay last segment") { replay.onPaused() }
+            guarded("replay last segment") { replay.cutNow() }
             stopped = true
             guarded("replay stop") { replay.stop() }
         }

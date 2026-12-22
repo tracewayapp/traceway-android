@@ -61,6 +61,11 @@ internal class OpampHttpClient(
      * good (bad credentials or no OpAMP support).
      */
     private val onStopped: ((Int) -> Unit)? = null,
+    /**
+     * Called after the server answered a poll with a valid OpAMP response
+     * (and any new remote config in it was applied).
+     */
+    private val onConnected: (() -> Unit)? = null,
     private val http: HttpTransport = UrlConnectionTransport,
     private val scheduler: TaskScheduler,
     defaultPollIntervalMs: Long = 300_000L,
@@ -304,6 +309,9 @@ internal class OpampHttpClient(
                 )
             }
             reportNow = true
+        }
+        if (!synchronized(lock) { stopped }) {
+            onConnected?.let { callback -> guarded("opamp callback") { callback() } }
         }
         // The server answers a poll it cannot evaluate with ReportFullState; this
         // client always sends its full state, so it only needs to poll again. A

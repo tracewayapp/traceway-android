@@ -175,9 +175,17 @@ internal class HangWatchdog(
     private var probe: Probe? = null
 
     private inner class Probe(val postedAt: Long) : Runnable {
-        /** Whether [listener] was told it stalled: it is told it ended too. */
-        @Volatile
+        // Guarded by [lock]: serializes stalled/ended delivery without holding [lock] across I/O or callbacks.
+        /** True while a [tick] owns listener delivery for this probe. */
+        var stalling = false
+
+        /** True once [listener].stalled was entered (or claimed) and [listener].ended has not yet been claimed. */
         var stalled = false
+
+        /** True once [ran] or [stop] ended this probe. */
+        var finished = false
+        var finishedBlockedMs = 0L
+        var finishedReport = false
 
         // Runs in the app's main looper: nothing may escape into it.
         override fun run() = guarded("hang probe") { ran(this) }
@@ -192,14 +200,30 @@ internal class HangWatchdog(
     }
 
     fun stop() {
-        val dropped = synchronized(lock) {
+        var endBlocked = 0L
+        val notifyEnd = synchronized(lock) {
             running = false
             timer?.cancel()
             timer = null
-            probe.also { probe = null }
+            val dropped = probe
+            probe = null
+            if (dropped != null && !dropped.finished) {
+                endBlocked = clock() - dropped.postedAt
+                dropped.finished = true
+                dropped.finishedBlockedMs = endBlocked
+                dropped.finishedReport = false
+                if (!dropped.stalling && dropped.stalled) {
+                    dropped.stalled = false
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         }
-        if (dropped != null && dropped.stalled) {
-            guarded("hang stop") { listener?.ended(clock() - dropped.postedAt, report = false) }
+        if (notifyEnd) {
+            guarded("hang stop") { listener?.ended(endBlocked, report = false) }
         }
     }
 
@@ -213,19 +237,46 @@ internal class HangWatchdog(
             if (outstanding == null) {
                 post = Probe(clock())
                 probe = post
-            } else if (listener != null) {
+            } else if (listener != null && !outstanding.finished && !outstanding.stalling) {
                 waitedMs = clock() - outstanding.postedAt
-                if (waitedMs >= listener.thresholdMs) waiting = outstanding
+                if (waitedMs >= listener.thresholdMs) {
+                    outstanding.stalling = true
+                    waiting = outstanding
+                }
             }
             timer = schedule(intervalMs) { tick() }
         }
         val w = waiting
         if (w != null && listener != null) {
-            guarded("hang stalled") {
-                if (!excused()) {
-                    w.stalled = true
-                    listener.stalled(waitedMs)
+            var endBlocked = 0L
+            var endReport = false
+            var notifyEnd = false
+            try {
+                val ours = guarded("hang excused", true) { !excused() }
+                val shouldStall = synchronized(lock) {
+                    if (w.finished || probe !== w || !ours) {
+                        false
+                    } else {
+                        w.stalled = true
+                        true
+                    }
                 }
+                if (shouldStall) {
+                    guarded("hang stalled") { listener.stalled(waitedMs) }
+                }
+            } finally {
+                synchronized(lock) {
+                    w.stalling = false
+                    if (w.finished && w.stalled) {
+                        w.stalled = false
+                        endBlocked = w.finishedBlockedMs
+                        endReport = w.finishedReport
+                        notifyEnd = true
+                    }
+                }
+            }
+            if (notifyEnd) {
+                guarded("hang ended") { listener.ended(endBlocked, report = endReport) }
             }
         }
         val p = post ?: return
@@ -235,6 +286,21 @@ internal class HangWatchdog(
             false
         }
         if (!posted) synchronized(lock) { if (probe === p) probe = null }
+    }
+
+    private fun finishProbe(p: Probe, blockedMs: Long, report: Boolean): Boolean = synchronized(lock) {
+        if (p.finished) return false
+        p.finished = true
+        p.finishedBlockedMs = blockedMs
+        p.finishedReport = report
+        if (p.stalling) {
+            false
+        } else if (p.stalled) {
+            p.stalled = false
+            true
+        } else {
+            false
+        }
     }
 
     private fun ran(p: Probe) {
@@ -247,7 +313,9 @@ internal class HangWatchdog(
         val blocked = at - p.postedAt
         val ours = guarded("hang excused", true) { !excused() }
         if (blocked >= thresholdMs && ours) guarded("hang metric") { onHang(blocked) }
-        if (p.stalled) guarded("hang ended") { listener?.ended(blocked, report = ours) }
+        if (finishProbe(p, blocked, report = ours)) {
+            guarded("hang ended") { listener?.ended(blocked, report = ours) }
+        }
     }
 }
 

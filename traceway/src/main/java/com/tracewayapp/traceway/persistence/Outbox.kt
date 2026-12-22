@@ -275,7 +275,10 @@ internal class Outbox(
     }
 
     /** [drain] and waits up to [timeoutMs] for it; true when it finished. */
-    fun drainBlocking(timeoutMs: Long): Boolean = drain().await(timeoutMs)
+    fun drainBlocking(timeoutMs: Long): Boolean {
+        if (disposed || !claimed) return true
+        return drainer.runFresh().await(timeoutMs)
+    }
 
     private fun drainNow() {
         if (!claimed || disposed) return

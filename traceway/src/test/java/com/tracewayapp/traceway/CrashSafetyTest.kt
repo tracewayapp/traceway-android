@@ -363,6 +363,28 @@ class CrashSafetyTest {
     }
 
     @Test
+    fun explicitFlushDoesNotSpinWhenForceFlushReturnsSingletonSuccess() {
+        var requests = 0
+        val startNanos = System.nanoTime()
+        flushBatchQueue(5000) {
+            requests++
+            CompletableResultCode.ofSuccess()
+        }
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+        assertEquals(2, requests)
+        assertTrue("should return immediately, took ${elapsedMs}ms", elapsedMs < 500)
+
+        var failureRequests = 0
+        val startFail = System.nanoTime()
+        flushBatchQueue(5000) {
+            failureRequests++
+            CompletableResultCode.ofFailure()
+        }
+        assertEquals(2, failureRequests)
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startFail) < 500)
+    }
+
+    @Test
     fun aThrowingExporterNeverReachesTheApp() {
         val c = start()
         logs.failing = true

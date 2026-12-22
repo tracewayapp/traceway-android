@@ -23,18 +23,28 @@ class ControlStateTest {
         var now = 0L
         val control = ControlState(defaultSettings(), ceilingsFrom(screenCapture = true), now = { now })
         assertEquals(Mode.BUFFER, control.replayMode)
+        assertFalse(control.hasReplayOverride)
         control.addOverride(StreamOverride(signals = listOf("*"), untilMs = 1000))
         assertEquals(Mode.BUFFER, control.replayMode)
+        assertFalse(control.hasReplayOverride)
         control.addOverride(StreamOverride(signals = emptyList(), untilMs = 2000, replay = true))
         assertEquals(Mode.STREAM, control.replayMode)
+        assertTrue(control.hasReplayOverride)
         assertEquals(1000L, control.nextOverrideExpiryMs)
         now = 2001
         assertEquals(Mode.BUFFER, control.replayMode)
+        assertFalse(control.hasReplayOverride)
         assertNull(control.nextOverrideExpiryMs)
         control.applyRemote(parseSettingsDocument("""{"replay":{"mode":"stream","sessionSampleRate":1}}"""))
         assertEquals(Mode.STREAM, control.replayMode)
+        assertFalse(control.hasReplayOverride)
         control.applyRemote(parseSettingsDocument("""{"replay":{"mode":"off"}}"""))
         assertEquals(Mode.OFF, control.replayMode)
+        // Kill switch disables hasReplayOverride even with an active replay override.
+        control.addOverride(StreamOverride(signals = emptyList(), untilMs = 5000, replay = true))
+        assertTrue(control.hasReplayOverride)
+        control.applyRemote(parseSettingsDocument("""{"enabled":false}"""))
+        assertFalse(control.hasReplayOverride)
     }
 
     @Test

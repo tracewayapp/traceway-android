@@ -114,4 +114,37 @@ class ErrorHandlerTest {
         assertEquals(0, reported)
         assertSame(error, chained.single())
     }
+
+    @Test
+    fun aSecondConcurrentCrashThatTimesOutSkipsOnCrashAndStillForwards() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val seen = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+        ErrorHandler(
+            onCrash = { _, e ->
+                seen.add(e)
+                entered.countDown()
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            },
+            concurrentWaitMs = 50,
+        ).install()
+        val handler = Thread.getDefaultUncaughtExceptionHandler()!!
+        val firstError = RuntimeException("first")
+        val secondError = RuntimeException("second")
+        val t1 = Thread { handler.uncaughtException(Thread.currentThread(), firstError) }
+        t1.start()
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        val t2 = Thread { handler.uncaughtException(Thread.currentThread(), secondError) }
+        t2.start()
+        t2.join(5000)
+        assertTrue("second crash did not hang", !t2.isAlive)
+        assertEquals("second crash must not enter onCrash concurrently", listOf<Throwable>(firstError), seen)
+        assertTrue("second crash still forwarded to previous handler", synchronized(chained) { secondError in chained })
+
+        release.countDown()
+        t1.join(5000)
+        assertEquals(listOf<Throwable>(firstError), seen)
+        assertTrue(synchronized(chained) { firstError in chained })
+    }
 }
