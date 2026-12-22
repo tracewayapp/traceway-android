@@ -178,7 +178,7 @@ internal class SessionManager(
                 lastActivity != null && lastActivity in startedAt..now
             ) {
                 val index = restoredSegmentIndex(stored)
-                if (index != null && now - lastActivity < inactivityMs && now - startedAt < maxDurationMs) {
+                if ((!background || stored["ended"] != true) && index != null && now - lastActivity < inactivityMs && now - startedAt < maxDurationMs) {
                     resumed = SessionInfo(id, startedAt)
                     resumedActivity = lastActivity
                     segmentIndex = index

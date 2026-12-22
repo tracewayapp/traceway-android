@@ -460,4 +460,21 @@ class RecordingsTransportTest {
         assertTrue(transport.flushBlocking(1000))
         assertEquals(listOf("spooled"), http.requests.flatMap { r -> segmentsOf(r).map { it["exceptionId"] } })
     }
+
+    @Test
+    fun stopCancelsPendingRetryTimerAndBlocksFurtherUploads() {
+        val http = FakeHttp()
+        http.handler = { HttpResponse(429, headers = mapOf("Retry-After" to "2")) }
+        val transport = RecordingsTransport(url, "tok", http, scheduler)
+        transport.send(listOf(segment("throttled")))
+        assertEquals(1, http.requests.size)
+        assertEquals(1, scheduler.pendingTimers)
+
+        transport.stop()
+        assertEquals(0, scheduler.pendingTimers)
+        http.handler = { HttpResponse(200) }
+        scheduler.advance(10_000)
+        assertTrue(transport.flushBlocking(1000))
+        assertEquals("stopped transport must not retry after shutdown", 1, http.requests.size)
+    }
 }

@@ -1,3 +1,10 @@
+## 2.3.0 — 2026-12-22
+
+- **Replay recovery, consent & delivery**: persist segment indices before upload so immediate restarts never overwrite segment 0; retry queued recordings after network outages; verify capture privacy settings on spooled clips across restarts (dropping legacy unlabelled clips under stricter policies); prevent crash-handler upload races; honor `Retry-After` delays (capped at one day) across flushes and policy changes; enforce upload queue limits on retries; cancel pending retry timers and stop delayed executor tasks cleanly on `shutdown()`.
+- **Session boundaries & user attribution**: keep previous-run user attributes isolated on recovered sessions, crashes, and hangs; prevent unreported sessions from backdating after opt-in; prevent background launches from resurrecting cleanly ended sessions; check inactivity expiry before shutdown and validate corrupted/future stored sessions.
+- **Metrics, OpAMP & concurrency**: queue custom startup `Traceway.metric()`/`count()` calls with snapshotted dimensions; bypass `replay.sessionSampleRate` when active capture or trigger overrides request replay; confirm cached captures only after OpAMP response; fix `HangWatchdog` stop race, async issue flushing, executor rejection hangs on shutdown, and main-thread `withoutFillers()` scan cap.
+- **Wireframe & rendering**: update icon color cache on tint/filter changes, fix partial star ratings and RTL controls, and keep Compose/View replay fidelity accurate.
+
 ## 2.2.0 — 2026-12-04
 
 - **Session replay is on by default**: `TracewayOptions.screenCapture` now defaults to `true` (from Java, the builder's default too), as replay does in the browser and React Native SDKs. `screenCapture` is a ceiling, so an app that left it unset could never record replay, even under a Data Collection rule that streams every session; such a rule now applies to it. Frames stay on the device: replay leaves it as the clip of a captured exception, or while a capture, trigger or rule streams it. Standalone mode (no token) records nothing.

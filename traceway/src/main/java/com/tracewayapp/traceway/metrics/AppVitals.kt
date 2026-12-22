@@ -182,6 +182,9 @@ internal class HangWatchdog(
         /** True once [listener].stalled was entered (or claimed) and [listener].ended has not yet been claimed. */
         var stalled = false
 
+        /** True once [ran] has claimed this probe and is checking [excused] outside [lock]. */
+        var resolving = false
+
         /** True once [ran] or [stop] ended this probe. */
         var finished = false
         var finishedBlockedMs = 0L
@@ -237,7 +240,7 @@ internal class HangWatchdog(
             if (outstanding == null) {
                 post = Probe(clock())
                 probe = post
-            } else if (listener != null && !outstanding.finished && !outstanding.stalling) {
+            } else if (listener != null && !outstanding.finished && !outstanding.stalling && !outstanding.resolving) {
                 waitedMs = clock() - outstanding.postedAt
                 if (waitedMs >= listener.thresholdMs) {
                     outstanding.stalling = true
@@ -288,12 +291,13 @@ internal class HangWatchdog(
         if (!posted) synchronized(lock) { if (probe === p) probe = null }
     }
 
-    private fun finishProbe(p: Probe, blockedMs: Long, report: Boolean): Boolean = synchronized(lock) {
-        if (p.finished) return false
+    private fun finishProbe(p: Probe, blockedMs: Long, report: Boolean): Pair<Boolean, Boolean> = synchronized(lock) {
+        if (p.finished || !running) return false to false
+        if (probe === p) probe = null
         p.finished = true
         p.finishedBlockedMs = blockedMs
         p.finishedReport = report
-        if (p.stalling) {
+        val notifyEnd = if (p.stalling) {
             false
         } else if (p.stalled) {
             p.stalled = false
@@ -301,19 +305,21 @@ internal class HangWatchdog(
         } else {
             false
         }
+        true to notifyEnd
     }
 
     private fun ran(p: Probe) {
         val at = clock()
         synchronized(lock) {
-            if (probe !== p) return
-            probe = null
-            if (!running) return
+            if (probe !== p || !running || p.finished || p.resolving) return
+            p.resolving = true
         }
         val blocked = at - p.postedAt
         val ours = guarded("hang excused", true) { !excused() }
+        val (claimed, notifyEnd) = finishProbe(p, blocked, report = ours)
+        if (!claimed) return
         if (blocked >= thresholdMs && ours) guarded("hang metric") { onHang(blocked) }
-        if (finishProbe(p, blocked, report = ours)) {
+        if (notifyEnd) {
             guarded("hang ended") { listener?.ended(blocked, report = ours) }
         }
     }

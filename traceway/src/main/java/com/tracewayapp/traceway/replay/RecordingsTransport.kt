@@ -125,6 +125,7 @@ internal class RecordingsTransport(
     }
 
     private var retry: Retry? = null
+    private var stopped = false
     private var generation = 0
     private var spoolSequence = 0
     private var spoolLoaded = false
@@ -245,10 +246,19 @@ internal class RecordingsTransport(
         for (b in dropped) b.spoolFile?.delete()
     }
 
+    /** Stops retry timers and prevents further network uploads after shutdown. */
+    fun stop() {
+        synchronized(lock) {
+            stopped = true
+            retry?.timer?.cancel()
+            retry = null
+        }
+    }
+
     /** Skips local backoff, while respecting the server's Retry-After. */
     fun flush(): CompletableResultCode {
         synchronized(lock) {
-            if (retry?.fromServer == true) return CompletableResultCode.ofSuccess()
+            if (stopped || retry?.fromServer == true) return CompletableResultCode.ofSuccess()
             retry?.timer?.cancel()
             retry = null
         }
@@ -260,10 +270,11 @@ internal class RecordingsTransport(
 
     /** Install the delay under the same lock as the batch it covers. */
     private fun scheduleRetry(next: Retry) {
+        if (stopped) return
         retry = next
         next.timer = scheduler.schedule(next.delayMs) {
             synchronized(lock) {
-                if (retry !== next) return@schedule
+                if (stopped || retry !== next) return@schedule
                 retry = null
             }
             drainer.run()
@@ -281,7 +292,7 @@ internal class RecordingsTransport(
             val gen: Int
             synchronized(lock) {
                 // A drain that started earlier can still reach a retry or the crash's last clips.
-                if (retry != null || holdingForDisk) return
+                if (stopped || retry != null || holdingForDisk) return
                 batch = queue.removeFirstOrNull() ?: return
                 queuedBytes -= batch.bytes
                 inFlight = batch

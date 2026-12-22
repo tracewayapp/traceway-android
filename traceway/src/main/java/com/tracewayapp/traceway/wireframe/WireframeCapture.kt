@@ -985,14 +985,18 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
     }
 
     /** [text] without the fillers an ellipsized layout puts after its `…`; [text] itself when it has none. */
-    private fun withoutFillers(text: CharSequence): CharSequence {
+    private fun withoutFillers(text: CharSequence, maxChars: Int = MAX_TEXT_CHARS): CharSequence {
+        val scanLimit = minOf(text.length, maxChars)
         var i = 0
-        while (i < text.length && text[i] != ELLIPSIS_FILLER) i++
-        if (i == text.length) return text
+        while (i < scanLimit && text[i] != ELLIPSIS_FILLER) i++
+        if (i == scanLimit) return text
         eb.setLength(0)
         for (k in 0 until text.length) {
             val ch = text[k]
-            if (ch != ELLIPSIS_FILLER) eb.append(ch)
+            if (ch != ELLIPSIS_FILLER) {
+                eb.append(ch)
+                if (eb.length >= maxChars) break
+            }
         }
         return eb
     }

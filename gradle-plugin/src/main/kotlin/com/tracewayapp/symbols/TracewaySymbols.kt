@@ -163,13 +163,17 @@ object TracewaySymbols {
 
     data class UploadResult(val status: Int, val body: String)
 
+    private val httpClient: HttpClient by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build()
+    }
+
     fun upload(endpoint: String, token: String, parts: List<Part>): UploadResult {
         val boundary = "----traceway" + UUID.randomUUID().toString().replace("-", "")
         val contentLength = multipartContentLength(boundary, parts)
 
-        val client = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .build()
         val bodyPublisher = HttpRequest.BodyPublishers.fromPublisher(
             HttpRequest.BodyPublishers.ofInputStream { multipartInputStream(boundary, parts) },
             contentLength,
@@ -181,7 +185,7 @@ object TracewaySymbols {
             .POST(bodyPublisher)
             .build()
 
-        val response = client.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+        val response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
         return UploadResult(response.statusCode(), response.body() ?: "")
     }
 }

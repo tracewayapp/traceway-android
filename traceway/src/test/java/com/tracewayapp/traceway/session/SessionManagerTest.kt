@@ -291,4 +291,19 @@ class SessionManagerTest {
         assertEquals(1, events.size)
         m.stop()
     }
+
+    @Test
+    fun aBackgroundLaunchDoesNotResurrectACleanlyEndedSession() {
+        val store = StateStore(null)
+        val first = manager(store).apply { start() }
+        val id = first.currentId!!
+        // Clean shutdown persists ended = true.
+        first.stop(ended = true)
+
+        scheduler.nowMs += 60_000
+        val bg = manager(store).apply { start(background = true) }
+        assertNull("background launch must not resurrect an ended session", bg.currentId)
+        assertEquals(listOf("start:$id"), events)
+        bg.stop()
+    }
 }

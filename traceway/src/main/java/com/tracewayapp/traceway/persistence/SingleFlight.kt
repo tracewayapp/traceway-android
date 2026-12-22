@@ -25,16 +25,22 @@ internal class SingleFlight(
             result = CompletableResultCode()
             running = result
         }
-        scheduler.io {
-            try {
-                work()
-            } catch (_: Throwable) {
-                // A failing run must not wedge the next one.
-            } finally {
+        scheduler.io(
+            task = {
+                try {
+                    work()
+                } catch (_: Throwable) {
+                    // A failing run must not wedge the next one.
+                } finally {
+                    synchronized(lock) { running = null }
+                    result.succeed()
+                }
+            },
+            onRejected = {
                 synchronized(lock) { running = null }
                 result.succeed()
-            }
-        }
+            },
+        )
         return result
     }
 

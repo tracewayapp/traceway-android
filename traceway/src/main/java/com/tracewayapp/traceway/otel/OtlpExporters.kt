@@ -197,18 +197,21 @@ internal class OtlpSender(
         // The server refused this destination a moment ago: the batch is dropped as a refused one is, unencoded.
         if (gate.paused(scheduler.now())) return CompletableResultCode.ofFailure()
         val result = track()
-        scheduler.io {
-            val body = try {
-                encode()
-            } catch (_: Throwable) {
-                null
-            }
-            when {
-                body == null -> result.fail()
-                diskOnly -> complete(result, queue(body))
-                else -> attempt(body, gzip(body), 0, result)
-            }
-        }
+        scheduler.io(
+            task = {
+                val body = try {
+                    encode()
+                } catch (_: Throwable) {
+                    null
+                }
+                when {
+                    body == null -> result.fail()
+                    diskOnly -> complete(result, queue(body))
+                    else -> attempt(body, gzip(body), 0, result)
+                }
+            },
+            onRejected = { result.fail() },
+        )
         return result
     }
 
@@ -221,18 +224,19 @@ internal class OtlpSender(
         }
 
     private fun attempt(body: ByteArray, compressed: ByteArray, n: Int, result: CompletableResultCode) {
-        scheduler.io {
-            // Paused since the batch was handed over or tried last: it is not posted, and not kept either. This is
-            // also where a crashing process ends up when the disk did not take the batch.
-            if (gate.paused(scheduler.now())) {
-                result.fail()
-                return@io
-            }
-            val status = postOnce(http, destination.url, otlpHeaders(destination), compressed)
-            gate.answered(status, scheduler.now())
-            when {
-                status in 200..299 -> result.succeed()
-                isRefusal(status) -> {
+        scheduler.io(
+            task = {
+                // Paused since the batch was handed over or tried last: it is not posted, and not kept either. This is
+                // also where a crashing process ends up when the disk did not take the batch.
+                if (gate.paused(scheduler.now())) {
+                    result.fail()
+                    return@io
+                }
+                val status = postOnce(http, destination.url, otlpHeaders(destination), compressed)
+                gate.answered(status, scheduler.now())
+                when {
+                    status in 200..299 -> result.succeed()
+                    isRefusal(status) -> {
                     dropWaiting()
                     result.fail()
                 }
@@ -259,7 +263,9 @@ internal class OtlpSender(
                     if (persistNow) complete(result, queue(body))
                 }
             }
-        }
+            },
+            onRejected = { result.fail() },
+        )
     }
 
     /** The batches between two attempts would be refused as the one just answered was: they go with it. */

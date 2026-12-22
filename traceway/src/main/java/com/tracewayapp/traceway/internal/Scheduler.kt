@@ -5,6 +5,7 @@ import java.util.PriorityQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,6 +32,9 @@ internal interface TaskScheduler {
     /** Runs [task] on the I/O pool, as soon as a thread is free. */
     fun io(task: () -> Unit)
 
+    /** Like [io], invoking [onRejected] if the pool has already shut down. */
+    fun io(task: () -> Unit, onRejected: () -> Unit) = io(task)
+
     /**
      * Runs [task] on the disk thread: local writes that must not wait behind
      * a request stuck on a slow network (the app may be killed in the
@@ -38,12 +42,16 @@ internal interface TaskScheduler {
      */
     fun disk(task: () -> Unit) = io(task)
 
+    /** Like [disk], invoking [onRejected] if the disk executor has shut down. */
+    fun disk(task: () -> Unit, onRejected: () -> Unit) = io(task, onRejected)
+
     fun shutdown()
 }
 
 /** [base], with its I/O on the disk thread: for modules that only write files. */
 internal class DiskScheduler(private val base: TaskScheduler) : TaskScheduler by base {
     override fun io(task: () -> Unit) = base.disk(task)
+    override fun io(task: () -> Unit, onRejected: () -> Unit) = base.disk(task, onRejected)
 }
 
 internal class ExecutorScheduler(
@@ -71,23 +79,30 @@ internal class ExecutorScheduler(
         }
     }
 
-    override fun io(task: () -> Unit) {
+    override fun io(task: () -> Unit) = io(task) {}
+
+    override fun io(task: () -> Unit, onRejected: () -> Unit) {
         try {
             ioPool.execute { runGuarded(task) }
         } catch (_: Throwable) {
-            // Shut down: the work is dropped, as everything else is.
+            // Shut down: let the caller complete any pending handle immediately.
+            runGuarded(onRejected)
         }
     }
 
-    override fun disk(task: () -> Unit) {
+    override fun disk(task: () -> Unit) = disk(task) {}
+
+    override fun disk(task: () -> Unit, onRejected: () -> Unit) {
         try {
             diskThread.execute { runGuarded(task) }
         } catch (_: Throwable) {
+            runGuarded(onRejected)
         }
     }
 
     override fun shutdown() {
-        timer.shutdown()
+        (timer as? ScheduledThreadPoolExecutor)?.executeExistingDelayedTasksAfterShutdownPolicy = false
+        timer.shutdownNow()
         ioPool.shutdown()
         diskThread.shutdown()
     }

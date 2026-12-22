@@ -1870,7 +1870,12 @@ class TracewayClient private constructor(
             }
         }
         guarded("shutdown opamp") { opamp?.stop() }
-        guarded("shutdown replay") { synchronized(lock) { replay.stop() } }
+        guarded("shutdown replay") {
+            synchronized(lock) {
+                replay.stop()
+                recordings.stop()
+            }
+        }
         uninstallHooks()
         guarded("shutdown health") {
             synchronized(healthLock) {

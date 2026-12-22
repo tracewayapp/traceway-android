@@ -356,6 +356,7 @@ internal class ReplayEngine(
             scheduler.disk { store.flush() }
             replay.whenEncoded {
                 recordings.flush().whenComplete {
+                    guarded("replay transport stop") { recordings.stop() }
                     guarded("replay spool") { recordings.spool() }
                     guarded("replay shutdown") { scheduler.shutdown() }
                 }
