@@ -1611,6 +1611,9 @@ internal object GalleryScenes {
             tap(toggle)
             expect(toggle.isChecked, "the tap turned the switch on")
             GalleryDayNightActivity.night = false
+            // Robolectric can reuse a ColorStateList resolved in the dark
+            // activity when the gallery runs after other tests in this JVM.
+            resetAndroidxColorCaches()
             open(GalleryDayNightActivity::class.java, screen)
             checkpoint("light", shows = listOf("Dark mode", "Colours come from the theme", "Dark button"))
         } finally {

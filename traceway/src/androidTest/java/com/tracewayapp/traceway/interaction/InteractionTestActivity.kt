@@ -2,6 +2,7 @@ package com.tracewayapp.traceway.interaction
 
 import android.app.Activity
 import android.os.Bundle
+import android.view.Gravity
 import android.widget.Button
 import android.widget.FrameLayout
 
@@ -18,7 +19,9 @@ class InteractionTestActivity : Activity() {
             text = "Pay"
             setOnClickListener { clicks++ }
         }
-        root.addView(button, FrameLayout.LayoutParams(400, 200))
+        // The system bars and the activity's title can overlay the top of
+        // an edge-to-edge window. Keep the synthetic taps in its content.
+        root.addView(button, FrameLayout.LayoutParams(400, 200, Gravity.CENTER))
         setContentView(root)
     }
 }

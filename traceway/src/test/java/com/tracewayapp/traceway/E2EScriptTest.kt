@@ -389,6 +389,8 @@ internal class E2EScript(private val dsn: String, private val control: File) {
     private fun run() {
         client = start()
         phase("start", mapOf("instance" to client.getInstanceId(), "session" to client.currentSessionId, "echo" to echo.url("/")), wait = false)
+        // The user signed in after session.start, before any replay was uploaded.
+        flushOffMain(15_000)
 
         // 1. Breadcrumbs, taps included, stay on the device until something needs them.
         val checkout = show(CheckoutActivity::class.java)
@@ -479,6 +481,8 @@ internal class E2EScript(private val dsn: String, private val control: File) {
         // 7. Metrics: the app's own next to what the SDK measured.
         Traceway.metric("e2e.checkout.amount", 30.59, mapOf("method" to "card"))
         Traceway.count("e2e.checkout.completed", 2.0)
+        flushOffMain(15_000)
+        Traceway.removeAttribute("user.id")
         flushOffMain(15_000)
         phase("metrics_sent")
 

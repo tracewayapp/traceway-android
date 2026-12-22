@@ -444,6 +444,32 @@ class MetricsRecorderTest {
     }
 
     @Test
+    fun customMetricsAtStartupObeyTheFirstSessionsSampleAndQueueLimit() {
+        for (sampled in listOf(false, true)) {
+            var session: String? = null
+            val r = recorder(
+                overlay = mapOf("metrics" to mapOf("sampleRate" to 0.5)),
+                session = { session },
+                deferUntilStart = true,
+            )
+            repeat(100) { r.recorder.count("bad name") }
+            r.recorder.metric("checkout.duration", 42.0)
+            repeat(100) { r.recorder.count("cart.add") }
+            assertEquals(0, r.recorder.aggregator.size)
+            session = sessionFor(0.5, sampled)
+            r.recorder.start()
+            r.recorder.flush()
+            r.recorder.stop()
+            if (sampled) {
+                assertEquals(42.0, r.decoded.histograms["checkout.duration"]?.sum)
+                assertEquals(63.0, r.decoded.sums["cart.add"])
+            } else {
+                assertTrue(r.bodies.isEmpty())
+            }
+        }
+    }
+
+    @Test
     fun customMetricsKeepToTheirNamesAndTwoDimensions() {
         val r = recorder()
         r.recorder.metric("checkout.duration", 420.0, mapOf("plan" to "pro", "b" to 1, "c" to 2))

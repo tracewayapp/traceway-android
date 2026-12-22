@@ -211,7 +211,6 @@ internal class WireframeImages(
             // A picture already encoded costs nothing more; a new one is copied and encoded only while the session's
             // budget has room (what it counts is what was uploaded: encoding uses none of it).
             if (budget?.hasRoom() == false) return null
-            if (all.size >= maxImages && !evictLingering() && !evictOldest()) return null
             // Copies are bounded per frame and while the encoder is behind: this picture waits for a later frame.
             val bytes = tw.toLong() * th * 4
             if (copiesThisFrame >= MAX_COPIES_PER_FRAME || copyNanosThisFrame >= MAX_COPY_NANOS_PER_FRAME ||
@@ -219,6 +218,8 @@ internal class WireframeImages(
             ) {
                 return null
             }
+            // Only make room once we can actually start the replacement.
+            if (all.size >= maxImages && !evictLingering() && !evictOldest()) return null
             copiesThisFrame++
             image = Image("p${nextIndex++}", generation, tw, th, nowMs)
             all.add(image)

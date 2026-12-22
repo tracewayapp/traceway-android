@@ -1,6 +1,5 @@
 package com.tracewayapp.traceway.diagnostics
 
-import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
@@ -84,14 +83,13 @@ internal object ExitReasons {
     const val MAX_REPORTS = 8
 
     /** The exit source of this device: Android's, from API 30. */
-    fun sourceFor(app: Application?, sdkInt: Int = Build.VERSION.SDK_INT): ExitSource? {
-        if (app == null || sdkInt < 30) return null
-        return AndroidExitSource(app, currentProcessName(app, sdkInt))
+    fun sourceFor(app: Application?): ExitSource? {
+        if (app == null || Build.VERSION.SDK_INT < 30) return null
+        return AndroidExitSource(app, currentProcessName(app))
     }
 
-    @SuppressLint("NewApi")
-    fun currentProcessName(app: Context?, sdkInt: Int = Build.VERSION.SDK_INT): String? = guarded("process name", null) {
-        if (sdkInt >= 28) {
+    fun currentProcessName(app: Context?): String? = guarded("process name", null) {
+        if (Build.VERSION.SDK_INT >= 28) {
             Application.getProcessName()
         } else {
             File("/proc/self/cmdline").readText().substringBefore('\u0000').trim().ifEmpty { null }

@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import com.tracewayapp.traceway.TracewayMaskMode
 import com.tracewayapp.traceway.TracewayMasks
 import com.tracewayapp.traceway.compose.TracewayMaskKey
@@ -326,9 +327,10 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
             val look = if (kind == FIELD) fieldLook(n, children) else FIELD_OUTLINED
             when (kind) {
                 FIELD -> field(config, rec, kids, editable!!.text, wd, hd, m, look)
-                TOGGLE -> toggle(rec, kids, role, toggle, selected, wd, hd, disabled)
-                SLIDER -> slider(rec, kids, range!!, wd, hd)
-                PROGRESS -> progress(rec, kids, range!!, wd, hd)
+                // A subtree can override the direction of its host view.
+                TOGGLE -> toggle(rec, kids, role, toggle, selected, wd, hd, disabled, n.layoutInfo.layoutDirection == LayoutDirection.Rtl)
+                SLIDER -> slider(rec, kids, range!!, wd, hd, n.layoutInfo.layoutDirection == LayoutDirection.Rtl)
+                PROGRESS -> progress(rec, kids, range!!, wd, hd, n.layoutInfo.layoutDirection == LayoutDirection.Rtl)
                 else -> {}
             }
             var light = -1f
@@ -558,7 +560,10 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
         out.add(c.element(rec, 2, rec.lookCls, c.one(t)))
     }
 
-    private fun toggle(rec: Rec, out: ArrayList<VNode>, role: Role?, state: ToggleableState?, selected: Boolean?, wd: Float, hd: Float, disabled: Boolean) {
+    private fun toggle(
+        rec: Rec, out: ArrayList<VNode>, role: Role?, state: ToggleableState?, selected: Boolean?,
+        wd: Float, hd: Float, disabled: Boolean, rtl: Boolean,
+    ) {
         val on = state == ToggleableState.On || state == ToggleableState.Indeterminate || (state == null && selected == true)
         var active = DEFAULT_PRIMARY
         var inactive = DEFAULT_OUTLINE
@@ -571,16 +576,17 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
         if (role == Role.Switch) {
             val tw = 52f
             val th = 32f
-            val cx = if (wide) wd - 16f - tw / 2 else wd / 2
+            val cx = if (!wide) wd / 2 else if (rtl) 16f + tw / 2 else wd - 16f - tw / 2
             sb.setLength(0)
-            WidgetCss.switchThumb(sb, tw, th, if (on) 24f else 16f, on, if (on) 0xFFFFFFFF.toInt() else inactive, compact = false)
+            WidgetCss.switchThumb(sb, tw, th, if (on) 24f else 16f, on, if (on) 0xFFFFFFFF.toInt() else inactive, compact = false, rtl = rtl)
             val thumb = c.element(rec, 6, null, WireframeCapture.EMPTY)
             sb.setLength(0)
             WidgetCss.switchTrack(sb, cx, hd / 2, tw, th, on, active, inactive, compact = false)
             out.add(c.element(rec, 5, null, c.one(thumb)))
             return
         }
-        val cx = if (wide) min(24f, hd / 2) else wd / 2
+        val inset = min(24f, hd / 2)
+        val cx = if (!wide) wd / 2 else if (rtl) wd - inset else inset
         val cy = hd / 2
         val kids = c.lists.acquire()
         try {
@@ -614,32 +620,33 @@ internal class WireframeComposeCapture(private val c: WireframeCapture) {
     }
 
     /** A slider: its track, the part up to the value, and the thumb. */
-    private fun slider(rec: Rec, out: ArrayList<VNode>, info: ProgressBarRangeInfo, wd: Float, hd: Float) {
+    private fun slider(rec: Rec, out: ArrayList<VNode>, info: ProgressBarRangeInfo, wd: Float, hd: Float, rtl: Boolean) {
         val fraction = fraction(info)
         val color = DEFAULT_PRIMARY
         val sb = c.sb
         val pad = min(10f, hd / 2)
         val width = max(0f, wd - 2 * pad)
+        val at = pad + width * (if (rtl) 1f - fraction else fraction)
         val cy = hd / 2
         sb.setLength(0)
         WidgetCss.sliderTrack(sb, pad, width, cy, withAlpha(color, 0.3f))
         out.add(c.element(rec, 5, null, WireframeCapture.EMPTY))
         sb.setLength(0)
-        WidgetCss.sliderTrack(sb, pad, width * fraction, cy, color)
+        WidgetCss.sliderTrack(sb, if (rtl) at else pad, width * fraction, cy, color)
         out.add(c.element(rec, 6, null, WireframeCapture.EMPTY))
         sb.setLength(0)
-        WidgetCss.sliderThumb(sb, pad + width * fraction, cy, color)
+        WidgetCss.sliderThumb(sb, at, cy, color)
         out.add(c.element(rec, 7, null, WireframeCapture.EMPTY))
     }
 
     /** A progress indicator: a bar when it is wide, a ring otherwise. */
-    private fun progress(rec: Rec, out: ArrayList<VNode>, info: ProgressBarRangeInfo, wd: Float, hd: Float) {
+    private fun progress(rec: Rec, out: ArrayList<VNode>, info: ProgressBarRangeInfo, wd: Float, hd: Float, rtl: Boolean) {
         val value = if (info == ProgressBarRangeInfo.Indeterminate) null else fraction(info)
         val color = DEFAULT_PRIMARY
         val sb = c.sb
         if (wd > hd * 2.5f) {
             sb.setLength(0)
-            WidgetCss.linearBar(sb, value, color)
+            WidgetCss.linearBar(sb, value, color, rtl)
             val bar = c.element(rec, 6, null, WireframeCapture.EMPTY)
             sb.setLength(0)
             sb.append("left:0;top:0;width:100%;height:100%;")

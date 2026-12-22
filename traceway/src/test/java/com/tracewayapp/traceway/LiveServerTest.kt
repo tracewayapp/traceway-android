@@ -1,9 +1,16 @@
 package com.tracewayapp.traceway
 
+import com.tracewayapp.traceway.internal.HttpTransport
 import com.tracewayapp.traceway.internal.Json
+import com.tracewayapp.traceway.internal.ManualScheduler
+import com.tracewayapp.traceway.internal.UrlConnectionTransport
+import com.tracewayapp.traceway.internal.parseConnectionString
+import com.tracewayapp.traceway.otel.SeenRequest
 import com.tracewayapp.traceway.replay.ReplaySource
 import com.tracewayapp.traceway.replay.SessionRecordingPayload
+import com.tracewayapp.traceway.replay.segmentsOf
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -28,16 +35,23 @@ class LiveServerTest {
     val tmp = TemporaryFolder()
 
     @After
-    fun tearDown() = TracewayClient.resetForTest()
+    fun tearDown() {
+        TracewayReplay.stop()
+        TracewayClient.resetForTest()
+    }
+
+    private fun sampleEvents(): List<Map<String, Any?>> {
+        val sample = listOf(File("build/wireframe-sessions/views/events.json"), File("build/wireframe-sample/events.json"))
+            .firstOrNull { it.exists() } ?: return emptyList()
+        @Suppress("UNCHECKED_CAST")
+        return Json.parse(sample.readText()) as List<Map<String, Any?>>
+    }
 
     @Test
     fun deliversAnExceptionWithItsBreadcrumbsAndClip() {
         val connection = System.getenv("TRACEWAY_E2E_CONNECTION")
         assumeTrue("set TRACEWAY_E2E_CONNECTION to run against a server", !connection.isNullOrEmpty())
-        val sample = listOf(File("build/wireframe-sessions/views/events.json"), File("build/wireframe-sample/events.json")).firstOrNull { it.exists() }
-            ?: File("build/wireframe-sample/events.json")
-        @Suppress("UNCHECKED_CAST")
-        val clip = if (sample.exists()) Json.parse(sample.readText()) as List<Map<String, Any?>> else emptyList()
+        val clip = sampleEvents()
 
         val client = TracewayClient.initializeForTest(
             connection,
@@ -74,6 +88,56 @@ class LiveServerTest {
         println("E2E session=$session instance=${client.getInstanceId()} settingsConsole=${client.settings.signal("console").mode}")
         assertTrue(session != null)
         client.shutdown(10_000)
+    }
+
+    @Test
+    fun onlyThePermittedClipReachesTheServerAfterStandaloneReplayRestarts() {
+        val connection = System.getenv("TRACEWAY_E2E_CONNECTION")
+        assumeTrue("set TRACEWAY_E2E_CONNECTION to run against a server", !connection.isNullOrEmpty())
+        val sample = sampleEvents()
+        assumeTrue("run WireframeSessionTest or WireframeSampleClipTest first", sample.isNotEmpty())
+        val destination = parseConnectionString(connection!!)
+        val client = TracewayClient.initializeForTest(
+            connection,
+            TracewayOptions(screenCapture = false, remoteConfig = false, environment = "e2e"),
+            TracewayTestOverrides(stateDirectory = tmp.newFolder("client")),
+        )
+        val session = checkNotNull(client.currentSessionId)
+        client.recordNavigation("/standalone")
+        client.flush(10_000)
+
+        val dir = tmp.newFolder("replay")
+        val sent = mutableListOf<SeenRequest>()
+        val statuses = mutableListOf<Int>()
+        val http = HttpTransport { url, headers, body, timeout ->
+            sent.add(SeenRequest(url, headers, body))
+            UrlConnectionTransport.post(url, headers, body, timeout).also { statuses.add(it.status) }
+        }
+        fun launch(scheduler: ManualScheduler) {
+            val options = TracewayReplayOptions(destination.token, destination.baseUrl)
+            val overrides = TracewayReplayOverrides(scheduler, http, SampleClip(sample), dir)
+            assertTrue(TracewayReplay.start(null, options, overrides))
+            TracewayReplay.setSession(session)
+            TracewayReplay.apply("buffer", 60_000, true, true, "off")
+        }
+
+        // The worker is free to send immediately. Both clips must wait for the next process.
+        val clock = ManualScheduler(System.currentTimeMillis() - 1000)
+        launch(clock)
+        assertTrue(TracewayReplay.flush(10_000, null, sync = true))
+        clock.advance(500)
+        TracewayReplay.apply("buffer", 60_000, true, false, "off")
+        assertTrue(TracewayReplay.flush(10_000, null, sync = true))
+        assertTrue(sent.isEmpty())
+        val spool = File(dir, "recordings")
+        assertEquals(2, spool.listFiles()!!.size)
+
+        TracewayReplay.killForTest()
+        launch(ManualScheduler(System.currentTimeMillis()))
+        assertEquals(listOf(0L), sent.flatMap(::segmentsOf).map { it["segmentIndex"] })
+        assertTrue(statuses.single() in 200..299)
+        assertTrue(spool.listFiles()!!.isEmpty())
+        println("Standalone replay session=$session events=${sample.size} received=1 discarded=1")
     }
 
     private class SampleClip(private val events: List<Map<String, Any?>>) : ReplaySource {

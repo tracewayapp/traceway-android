@@ -496,16 +496,16 @@ class StartApiTest {
         assertNull("an unreadable asset is none", uuidOf(TracewayOptions(), { throw java.io.IOException("no asset") }))
     }
 
-    /** AND2-2, CONTRACT §15: the SDK is 2.1.0; `telemetry.sdk.version` stays OpenTelemetry's own. */
+    /** The resource and scope report the artifact version. OpenTelemetry keeps its own version. */
     @Test
-    fun theSdkReportsItselfAs210() {
+    fun theSdkReportsItsPublishedVersion() {
         val client = TracewayClient.initializeForTest("tok@https://traceway.test", TracewayOptions(), overrides())
         client.captureException(RuntimeException("v"))
         client.flush(2000)
         val record = logs.all.first { it.eventName == "exception" }
-        assertEquals("2.1.0", record.resourceAttr("traceway.sdk.version"))
-        assertEquals("1.68.0", record.resourceAttr("telemetry.sdk.version"))
-        assertEquals("2.1.0", record.instrumentationScopeInfo.version)
+        assertEquals(BuildConfig.SDK_VERSION, record.resourceAttr("traceway.sdk.version"))
+        assertEquals(BuildConfig.OTEL_VERSION, record.resourceAttr("telemetry.sdk.version"))
+        assertEquals(BuildConfig.SDK_VERSION, record.instrumentationScopeInfo.version)
     }
 
     // ---- processes and the main thread ---------------------------------------------------------

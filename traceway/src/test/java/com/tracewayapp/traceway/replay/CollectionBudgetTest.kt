@@ -176,6 +176,48 @@ class CollectionBudgetTest {
     }
 
     @Test
+    fun aLateSegmentCannotResetEitherSessionBudget() {
+        val store = StateStore(null)
+        val budget = CollectionBudget(maxBytes = 100, store = store)
+        budget.use("old")
+        assertTrue(budget.admit("old", 90))
+        budget.use("new")
+        assertTrue(budget.admit("new", 80, pictures = carrying(budget, "new", "p0" to 60L)))
+        assertFalse(budget.admit("old", 20))
+        assertTrue(budget.admit("old", 10))
+        assertEquals(80L, budget.snapshot("new")["traceway.collection.bytes"])
+        assertEquals(60L, imageBytes(budget, "new"))
+        assertTrue(carrying(budget, "new", "p0" to 60L).new.isEmpty())
+        val restored = CollectionBudget(maxBytes = 100, store = store)
+        assertFalse(restored.admit("new", 21))
+        assertEquals(60L, imageBytes(restored, "new"))
+    }
+
+    @Test
+    fun aStaleEncodeCannotDisplaceTheActiveSessionWithoutAStore() {
+        val budget = CollectionBudget(maxBytes = 100)
+        budget.use("first")
+        budget.use("second")
+        budget.use("active")
+        assertTrue(budget.admit("active", 90))
+        assertFalse(budget.hasUploaded("first"))
+        budget.snapshot(null)
+        assertFalse(budget.admit("first", 1))
+        assertFalse(budget.admit("active", 11))
+        assertTrue(budget.admit("second", 100))
+    }
+
+    @Test
+    fun oversizedSavedCountersCannotWrapIntoAvailableRoom() {
+        val store = StateStore(null)
+        store.set("budget", mapOf("sessionId" to "s", "bytes" to Long.MAX_VALUE, "dropped" to Long.MAX_VALUE))
+        val budget = CollectionBudget(store = store)
+        assertFalse(budget.admit("s", 1))
+        assertEquals(Long.MAX_VALUE, budget.snapshot("s")["traceway.collection.bytes"])
+        assertEquals(Long.MAX_VALUE, budget.snapshot("s")["traceway.collection.dropped"])
+    }
+
+    @Test
     fun aStoreSetLaterIsReadBeforeTheNextCount() {
         val store = StateStore(null)
         store.set("budget", mapOf("sessionId" to "s1", "bytes" to 900L, "events" to 3L, "dropped" to 1L, "imageBytes" to 5L))

@@ -1283,7 +1283,12 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
                 out.add(element(rec, 1, null, EMPTY))
             }
             described == null && small && leaf != null && !pictureLike(leaf) -> {
-                val color = shapes.dominant(d).takeIf { it != 0 } ?: 0xFF757575.toInt()
+                // Changing an ImageView's tint or filter can leave its drawable, state and bounds unchanged.
+                val tint = v.imageTintList
+                val tintKey = tint?.getColorForState(v.drawableState, tint.defaultColor) ?: 0
+                val colorKey = (tintKey * 31 + System.identityHashCode(v.imageTintMode)) * 31 +
+                    System.identityHashCode(v.colorFilter)
+                val color = shapes.dominant(d, colorKey).takeIf { it != 0 } ?: 0xFF757575.toInt()
                 sb.append("color:").appendColor(color).append(';')
                 val glyph = if (m == MASK_NONE) glyphs.lookup(d, b.width(), b.height(), density) else null
                 if (glyph != null) {
@@ -1445,6 +1450,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
      * be read.
      */
     private fun switchToggle(v: CompoundButton, rec: Rec, out: ArrayList<VNode>, on: Boolean, accent: Int, w: Int, h: Int) {
+        val rtl = v.layoutDirection == View.LAYOUT_DIRECTION_RTL
         var trackW: Float
         var trackH: Float
         val cx: Float
@@ -1456,10 +1462,10 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             cx = track.bounds.exactCenterX() * inv
             cy = track.bounds.exactCenterY() * inv
         } else {
-            val room = (v.compoundPaddingRight - v.paddingRight) * inv
+            val room = (v.compoundPaddingEnd - v.paddingEnd) * inv
             trackW = min(max(room - 4f, 36f), 52f)
             trackH = if (trackW >= 48f) 32f else 14f
-            cx = (w - v.paddingRight) * inv - trackW / 2
+            cx = if (rtl) v.paddingLeft * inv + trackW / 2 else (w - v.paddingRight) * inv - trackW / 2
             cy = h / 2f * inv
         }
         val compact = trackH < 24f
@@ -1472,13 +1478,16 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
         var fill = 0
         var thumbColor = 0
         if (track != null && !track.bounds.isEmpty) {
-            val info = shapes.shape(track)
+            // MaterialSwitch animates both tints as the thumb moves. Its
+            // checked state alone only identifies the first animation frame.
+            val thumbDrawable = switchPart(v, thumb = true)
+            val position = thumbDrawable?.bounds?.left ?: 0
+            val info = shapes.shape(track, position)
             if ((info.fill ushr 24) >= 24) {
                 if (on && !compact) active = info.fill else fill = info.fill
             }
             if (!on && info.strokePx > 0f && (info.stroke ushr 24) >= 48) inactive = info.stroke
-            val thumbDrawable = switchPart(v, thumb = true)
-            if (thumbDrawable != null && !thumbDrawable.bounds.isEmpty) thumbColor = shapes.dominant(thumbDrawable)
+            if (thumbDrawable != null && !thumbDrawable.bounds.isEmpty) thumbColor = shapes.dominant(thumbDrawable, position)
         }
         if (!v.isEnabled && thumbColor == 0) {
             active = withAlpha(active, 0.38f)
@@ -1492,7 +1501,7 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             else -> inactive
         }
         sb.setLength(0)
-        WidgetCss.switchThumb(sb, trackW, trackH, knob, on, thumb, compact)
+        WidgetCss.switchThumb(sb, trackW, trackH, knob, on, thumb, compact, rtl)
         val t = element(rec, TOGGLE_ROLE + 2, null, EMPTY)
         sb.setLength(0)
         WidgetCss.switchTrack(sb, cx, cy, trackW, trackH, on, active, inactive, compact, fill)
@@ -1532,15 +1541,37 @@ internal class WireframeCapture(context: Context?, onAssetReady: () -> Unit = {}
             val cw = (w - pl - v.paddingRight).coerceAtLeast(0) * inv
             val hd = h * inv
             val stars = v.numStars.coerceIn(1, 10)
-            val full = Math.round(v.rating).coerceIn(0, stars)
-            tb.setLength(0)
-            for (i in 0 until stars) tb.append(if (i < full) '★' else '☆')
-            val t = textNode(rec, PART_ROLE + 1, tb)
+            val rating = v.rating.coerceIn(0f, stars.toFloat())
+            val full = rating.toInt()
+            val color = indicatorColor(v)
+            val rtl = v.layoutDirection == View.LAYOUT_DIRECTION_RTL
+            val parts = if (rating > full) {
+                // Clip just the partial star. Its actual glyph width depends
+                // on the font available in the replaying browser.
+                val filled = (rating - full) * 100
+                val inactive = v.progressBackgroundTintList?.defaultColor ?: withAlpha(color, 0.3f)
+                sb.setLength(0)
+                sb.append("background:linear-gradient(to ").append(if (rtl) "left," else "right,")
+                    .appendColor(color).append(' ').appendNum1(filled).append("%,")
+                    .appendColor(inactive).append(' ').appendNum1(filled).append("%);")
+                    .append("-webkit-background-clip:text;background-clip:text;color:transparent;")
+                val partial = element(rec, SPAN_ROLE, null, one(textNode(rec, SPAN_ROLE + 1, "★")), "span")
+                buildList {
+                    if (full > 0) add(textNode(rec, PART_ROLE + 1, "★".repeat(full)))
+                    add(partial)
+                    if (full + 1 < stars) add(textNode(rec, SPAN_ROLE + 2, "☆".repeat(stars - full - 1)))
+                }
+            } else {
+                tb.setLength(0)
+                for (i in 0 until stars) tb.append(if (i < full) '★' else '☆')
+                one(textNode(rec, PART_ROLE + 1, tb))
+            }
             sb.setLength(0)
             sb.append("left:").appendPx(pl * inv).append(";top:0;width:").appendPx(cw).append(";height:").appendPx(hd)
                 .append(";font-size:").appendPx(min(hd * 0.8f, cw / stars * 1.1f)).append(";line-height:").appendPx(hd)
-                .append(";color:").appendColor(indicatorColor(v)).append(';')
-            kids.add(element(rec, PART_ROLE, "t n", one(t)))
+                .append(";color:").appendColor(color).append(';')
+            if (rtl) sb.append("direction:rtl;")
+            kids.add(element(rec, PART_ROLE, "t n", parts))
             indicatorBox(v, rec, out, kids, rl, rt, w, h, plain, alpha, m)
         } finally {
             lists.release()
@@ -2471,9 +2502,9 @@ internal class ShapeSampler {
         return info
     }
 
-    fun shape(d: Drawable): ShapeInfo {
+    fun shape(d: Drawable, tintPosition: Int = 0): ShapeInfo {
         val info = infoOf(d)
-        val key = keyOf(d)
+        val key = keyOf(d) * 31 + tintPosition
         if (info.key == key) return info
         info.key = key
         info.clear()
@@ -2665,9 +2696,9 @@ internal class ShapeSampler {
     }
 
     /** The most opaque color [d] draws (an icon's tint), opaque; 0 when it draws nothing. */
-    fun dominant(d: Drawable): Int {
+    fun dominant(d: Drawable, tintKey: Int = 0): Int {
         val info = infoOf(d)
-        val key = keyOf(d)
+        val key = keyOf(d) * 31 + tintKey
         if (info.dominantKey == key) return info.dominant
         info.dominantKey = key
         info.dominant = 0

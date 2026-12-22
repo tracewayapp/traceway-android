@@ -446,14 +446,27 @@ internal class MetricsRecorder(
 
     /** An app-defined distribution, e.g. `checkout.duration`. */
     fun metric(name: String, value: Double, dims: Map<String, Any?>? = null) {
-        if (!isCustomName(name) || !active) return
-        lock.withLock { aggregator.observe(name, value, customDims(dims)) }
+        if (!isCustomName(name)) return
+        if (!lock.withLock { ready }) {
+            // Keep bounded string labels, not the caller's mutable objects.
+            val labels = customDims(dims)
+            if (defer { metric(name, value, labels) }) return
+        }
+        if (!active) return
+        val labels = customDims(dims)
+        lock.withLock { aggregator.observe(name, value, labels) }
     }
 
     /** An app-defined counter. */
     fun count(name: String, n: Double = 1.0, dims: Map<String, Any?>? = null) {
-        if (!isCustomName(name) || !active) return
-        lock.withLock { aggregator.count(name, n, customDims(dims)) }
+        if (!isCustomName(name)) return
+        if (!lock.withLock { ready }) {
+            val labels = customDims(dims)
+            if (defer { count(name, n, labels) }) return
+        }
+        if (!active) return
+        val labels = customDims(dims)
+        lock.withLock { aggregator.count(name, n, labels) }
     }
 
     /**

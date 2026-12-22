@@ -200,7 +200,7 @@ class WireframeImagesTest {
 
     /** Pictures recorded as [policy] allows, encoded by [encoder] (by default never). */
     private fun images(policy: TracewayImagePolicy = TracewayImagePolicy.ALWAYS, encoder: Executor = Executor { }) =
-        WireframeImages(onReady = {}, encoder = encoder).apply {
+        WireframeImages(onReady = {}, encoder = encoder, nanos = { 0L }).apply {
             this.policy = policy
             beginCapture()
         }
@@ -441,8 +441,24 @@ class WireframeImagesTest {
     }
 
     @Test
+    fun aPictureThatMustWaitForTheNextFrameDoesNotEvictAReadyPicture() {
+        var clock = 0L
+        val images = WireframeImages(
+            onReady = {}, maxImages = 2, encoder = Executor { it.run() },
+            nanos = { clock.also { clock += WireframeImages.MAX_COPY_NANOS_PER_FRAME } },
+        ).apply { policy = TracewayImagePolicy.ALWAYS }
+        val previous = photo(color = Color.RED)
+        images.beginCapture()
+        images.lookup(previous, 100f, 50f)
+        images.beginCapture()
+        images.lookup(photo(color = Color.GREEN), 100f, 50f) // Used the frame's copy time.
+        images.lookup(photo(color = Color.BLUE), 100f, 50f) // No room to copy yet.
+        assertEquals("p0", images.lookup(previous, 100f, 50f)?.cls)
+    }
+
+    @Test
     fun pastTheCapPicturesNotShownForAWhileMakeRoom() {
-        val images = WireframeImages(onReady = {}, maxImages = 2, encoder = Executor { it.run() }).apply {
+        val images = WireframeImages(onReady = {}, maxImages = 2, encoder = Executor { it.run() }, nanos = { 0L }).apply {
             policy = TracewayImagePolicy.ALWAYS
         }
         val t0 = 1_000_000L
@@ -470,7 +486,7 @@ class WireframeImagesTest {
 
     @Test
     fun pastTheCapThePictureShownLongestAgoMakesRoomThoughItStillLingers() {
-        val images = WireframeImages(onReady = {}, maxImages = 2, encoder = Executor { it.run() }).apply {
+        val images = WireframeImages(onReady = {}, maxImages = 2, encoder = Executor { it.run() }, nanos = { 0L }).apply {
             policy = TracewayImagePolicy.ALWAYS
         }
         val t0 = 1_000_000L

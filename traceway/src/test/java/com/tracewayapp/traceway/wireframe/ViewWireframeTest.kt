@@ -1,6 +1,7 @@
 package com.tracewayapp.traceway.wireframe
 
 import android.content.Context
+import android.content.res.ColorStateList
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.button.MaterialButtonToggleGroup
 import androidx.recyclerview.widget.GridLayoutManager
@@ -67,6 +68,7 @@ import android.graphics.Insets
 import android.view.WindowInsets
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -599,6 +601,31 @@ class ViewWireframeTest {
     }
 
     @Test
+    fun anImageViewCanRecolorTheSameIconWithoutChangingItsState() {
+        lateinit var icon: ImageView
+        val s = RealScreen.open { a ->
+            icon = ImageView(a).apply {
+                setImageDrawable(ContextCompat.getDrawable(a, androidx.appcompat.R.drawable.abc_ic_search_api_material)!!.mutate())
+                imageTintList = ColorStateList.valueOf(Color.BLUE)
+            }
+            column(a, sized(icon, 24, 24))
+        }
+        fun iconStyle() = style(allNodes(s.screen()).single { it.attributes["class"]?.startsWith("ic") == true })
+        val before = iconStyle()
+        assertTrue(before, before.contains("color:#0000ff;"))
+        icon.imageTintList = ColorStateList.valueOf(Color.RED)
+        val after = iconStyle()
+        assertTrue(after, after.contains("color:#ff0000;"))
+        icon.imageTintList = ColorStateList.valueOf(Color.BLUE)
+        assertTrue(iconStyle().contains("color:#0000ff;"))
+        icon.setColorFilter(Color.GREEN)
+        val filtered = iconStyle()
+        assertTrue(filtered, filtered.contains("color:#00ff00;"))
+        icon.clearColorFilter()
+        assertTrue(iconStyle().contains("color:#0000ff;"))
+    }
+
+    @Test
     fun imagesArePlaceholdersWhenOffAndIconsAreGlyphShapes() {
         lateinit var photo: ImageView
         val s = RealScreen.open { a ->
@@ -735,6 +762,43 @@ class ViewWireframeTest {
     }
 
     @Test
+    fun aSwitchDoesNotKeepTheTintFromTheFirstFrameOfItsAnimation() {
+        lateinit var toggle: MaterialSwitch
+        val s = RealScreen.open { a ->
+            toggle = MaterialSwitch(a).apply { text = "Bluetooth" }
+            column(a, MaterialSwitch(a).apply { text = "Wi-Fi"; isChecked = true }, toggle)
+        }
+        fun tracks(n: VNode) = allNodes(n).filter { style(it).contains("width:52px;height:32px;border-radius:16px;") }
+            .map { style(it).substringAfter("border-radius:16px;") to style(it.children.single()) }.toList()
+        val before = tracks(s.screen())
+        assertEquals(2, before.size)
+        assertNotEquals(before.first(), before.last())
+        toggle.isChecked = true
+        s.screen()
+        repeat(8) { s.idle() }
+        val after = tracks(s.screen())
+        assertEquals("both switches are on", after.first(), after.last())
+    }
+
+    @Test
+    fun aRightToLeftSwitchMovesItsThumbToTheLeftWhenChecked() {
+        val info = org.robolectric.RuntimeEnvironment.getApplication().applicationInfo
+        info.flags = info.flags or android.content.pm.ApplicationInfo.FLAG_SUPPORTS_RTL
+        lateinit var toggle: MaterialSwitch
+        val s = RealScreen.open { a ->
+            toggle = MaterialSwitch(a).apply { text = "Wi-Fi"; layoutDirection = View.LAYOUT_DIRECTION_RTL }
+            column(a, toggle)
+        }
+        fun thumbLeft() = styleNumber(allNodes(s.screen()).single {
+            style(it).contains("width:52px;height:32px;border-radius:16px;")
+        }.children.single(), "left")
+        val off = thumbLeft()
+        toggle.isChecked = true
+        repeat(8) { s.idle() }
+        assertTrue("the checked thumb goes to the left", thumbLeft() < off)
+    }
+
+    @Test
     fun slidersProgressAndSpinners() {
         val s = RealScreen.open { a ->
             column(
@@ -788,6 +852,35 @@ class ViewWireframeTest {
         assertEquals(checked, fill(after, "Month"))
         screen = after
         assertTrue(fill(screen, "Week") != checked)
+    }
+
+    @Test
+    fun fractionalRatingsKeepThePartlyFilledStar() {
+        lateinit var rating: RatingBar
+        val s = RealScreen.open { a ->
+            rating = RatingBar(a).apply { numStars = 5; stepSize = 0.25f; this.rating = 3.5f }
+            column(a, rating)
+        }
+        fun partialStar(screen: VNode) = allNodes(screen).singleOrNull {
+            it.tag == "span" && it.children.singleOrNull()?.text == "★"
+        }?.let(::style).orEmpty()
+        val before = s.screen()
+        val half = partialStar(before)
+        assertTrue("3.5 must show a half star, got ${allText(before)}", half.contains("50%"))
+        assertTrue(half.contains("background-clip:text"))
+        rating.rating = 3.25f
+        val after = s.screen()
+        assertTrue(partialStar(after).contains("25%"))
+        val mirror = Mirror()
+        mirror.play(listOf(fullSnapshotOf(before)))
+        mirror.mutation(diffScreens(before, after)!!)
+        assertEquals(dumpVNode(after), mirror.screen.dump())
+        rating.rating = 4f
+        val whole = s.screen()
+        assertTrue(texts(whole).contains("★★★★☆"))
+        assertTrue(partialStar(whole).isEmpty())
+        mirror.mutation(diffScreens(after, whole)!!)
+        assertEquals(dumpVNode(whole), mirror.screen.dump())
     }
 
     @Test

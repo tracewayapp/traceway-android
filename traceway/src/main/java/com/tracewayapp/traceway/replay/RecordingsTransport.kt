@@ -1,5 +1,6 @@
 package com.tracewayapp.traceway.replay
 
+import com.tracewayapp.traceway.TracewayImagePolicy
 import com.tracewayapp.traceway.internal.Cancellable
 import com.tracewayapp.traceway.internal.HttpTransport
 import com.tracewayapp.traceway.internal.Json
@@ -12,6 +13,15 @@ import com.tracewayapp.traceway.persistence.await
 import io.opentelemetry.sdk.common.CompletableResultCode
 import java.io.File
 import java.io.FileOutputStream
+
+/** Privacy settings at capture time. A crash can postpone the upload until a stricter launch. */
+internal data class ReplayPrivacy(
+    val maskAllInputs: Boolean = true,
+    val images: TracewayImagePolicy = TracewayImagePolicy.OFF,
+) {
+    fun permits(recorded: ReplayPrivacy): Boolean =
+        (!maskAllInputs || recorded.maskAllInputs) && images >= recorded.images
+}
 
 internal class RecordingSegment(
     /** The `traceway.exception.id` of the exception this segment is a clip of. */
@@ -99,6 +109,7 @@ internal class RecordingsTransport(
         var body: ByteArray?,
         val count: Int,
         val bytes: Long,
+        val privacy: ReplayPrivacy,
         var spoolFile: File? = null,
     ) {
         var attempts = 0
@@ -109,7 +120,11 @@ internal class RecordingsTransport(
     private val queue = ArrayDeque<Batch>()
     private var queuedBytes = 0L
     private var inFlight: Batch? = null
-    private var timer: Cancellable? = null
+    private class Retry(val delayMs: Long, val fromServer: Boolean, val requeue: Boolean) {
+        var timer: Cancellable? = null
+    }
+
+    private var retry: Retry? = null
     private var generation = 0
     private var spoolSequence = 0
     private var spoolLoaded = false
@@ -123,11 +138,18 @@ internal class RecordingsTransport(
     val failedSegments: Int get() = synchronized(lock) { failed }
 
     /**
-     * A process about to die is handing over its last clips and will [spool] them: while true a pause gives up
-     * nothing, so the write to disk is what it is without one. Nothing is posted to a paused endpoint either way.
+     * A process about to die is handing over its last clips. Keep them through a pause and, when there is a
+     * spool, let the crash handler save them before it decides whether this process can wait for an upload.
      */
     @Volatile
     var keepForSpool = false
+
+    /** A full or unwritable disk can leave some of the crash's batches without a recovery file. */
+    val hasUnspooled: Boolean get() = synchronized(lock) {
+        inFlight?.let { it.spoolFile == null } == true || queue.any { it.spoolFile == null }
+    }
+
+    private val holdingForDisk get() = keepForSpool && spoolDirectory != null
 
     /** Called (without the transport's lock) after segments were given up: evicted, refused or out of retries. */
     @Volatile
@@ -148,7 +170,7 @@ internal class RecordingsTransport(
     val discards: Int get() = synchronized(lock) { generation }
 
     /** Queues [segments]; with [ifDiscards], only when nothing was discarded since [discards] had that value. */
-    fun send(segments: List<RecordingSegment>, ifDiscards: Int? = null) {
+    fun send(segments: List<RecordingSegment>, ifDiscards: Int? = null, privacy: ReplayPrivacy = ReplayPrivacy()) {
         if (segments.isEmpty()) return
         // The server refused the token or the address a moment ago: the segments are given up as refused ones are.
         if (!keepForSpool && gate.paused(scheduler.now())) {
@@ -162,7 +184,7 @@ internal class RecordingsTransport(
         }
         var bytes = 0L
         for (s in segments) bytes += s.bytes
-        enqueue(Batch(segments, null, segments.size, bytes), ifDiscards)
+        enqueue(Batch(segments, null, segments.size, bytes, privacy), ifDiscards)
         kick()
     }
 
@@ -175,20 +197,24 @@ internal class RecordingsTransport(
             }
             queue.addLast(batch)
             queuedBytes += batch.bytes
-            while (queuedBytes > maxQueuedBytes && queue.size > 1) {
-                val dropped = queue.removeFirst()
-                queuedBytes -= dropped.bytes
-                failed += dropped.count
-                evicted.add(dropped)
-            }
+            while (true) evicted.add(evictOldestIfFull() ?: break)
         }
         for (b in evicted) b.spoolFile?.delete()
         if (evicted.isNotEmpty()) failedNow()
     }
 
+    /** Under lock. Keep at least the newest batch, even when it alone is over the limit. */
+    private fun evictOldestIfFull(): Batch? {
+        if (queuedBytes <= maxQueuedBytes || queue.size <= 1) return null
+        val dropped = queue.removeFirst()
+        queuedBytes -= dropped.bytes
+        failed += dropped.count
+        return dropped
+    }
+
     /** Starts a drain unless one waits for a retry delay. */
     private fun kick() {
-        synchronized(lock) { if (timer != null) return }
+        synchronized(lock) { if (retry != null || holdingForDisk) return }
         drainer.run()
     }
 
@@ -204,19 +230,27 @@ internal class RecordingsTransport(
             generation++
             if (unloadedSpool && !spoolLoaded) spoolDiscarded = true
             dropped = ArrayList(queue)
+            // An HTTP request in progress may not return before the process dies.
+            // Remove its disk copy now, and keep a later crash from rewriting it.
+            inFlight?.let { dropped.add(it) }
+            inFlight = null
             queue.clear()
             queuedBytes = 0
-            timer?.cancel()
-            timer = null
+            // Retry-After covers the endpoint, including newly masked recordings.
+            if (retry?.fromServer != true) {
+                retry?.timer?.cancel()
+                retry = null
+            }
         }
         for (b in dropped) b.spoolFile?.delete()
     }
 
-    /** Sends what waits now, retry delays notwithstanding; completes when the queue was tried. */
+    /** Skips local backoff, while respecting the server's Retry-After. */
     fun flush(): CompletableResultCode {
         synchronized(lock) {
-            timer?.cancel()
-            timer = null
+            if (retry?.fromServer == true) return CompletableResultCode.ofSuccess()
+            retry?.timer?.cancel()
+            retry = null
         }
         return drainer.runFresh()
     }
@@ -224,13 +258,15 @@ internal class RecordingsTransport(
     /** [flush] and waits up to [timeoutMs]; true when it finished. */
     fun flushBlocking(timeoutMs: Long): Boolean = flush().await(timeoutMs)
 
-    private fun scheduleRetry(delayMs: Long) {
-        synchronized(lock) {
-            if (timer != null) return
-            timer = scheduler.schedule(delayMs) {
-                synchronized(lock) { timer = null }
-                drainer.run()
+    /** Install the delay under the same lock as the batch it covers. */
+    private fun scheduleRetry(next: Retry) {
+        retry = next
+        next.timer = scheduler.schedule(next.delayMs) {
+            synchronized(lock) {
+                if (retry !== next) return@schedule
+                retry = null
             }
+            drainer.run()
         }
     }
 
@@ -244,27 +280,35 @@ internal class RecordingsTransport(
             val batch: Batch
             val gen: Int
             synchronized(lock) {
+                // A drain that started earlier can still reach a retry or the crash's last clips.
+                if (retry != null || holdingForDisk) return
                 batch = queue.removeFirstOrNull() ?: return
                 queuedBytes -= batch.bytes
                 inFlight = batch
                 gen = generation
             }
-            val retryAfterMs = post(batch)
-            var done: File? = null
-            synchronized(lock) {
+            val next = post(batch)
+            var evicted = false
+            val done = synchronized(lock) {
                 inFlight = null
-                if (gen != generation || retryAfterMs == null) {
-                    done = batch.spoolFile
-                } else {
-                    queue.addFirst(batch)
-                    queuedBytes += batch.bytes
+                val discarded = gen != generation
+                if (next != null && (!discarded || next.fromServer)) {
+                    // A late response can still delay uploads. Never restore a revoked batch.
+                    val requeue = !discarded && next.requeue
+                    if (requeue) {
+                        queue.addFirst(batch)
+                        queuedBytes += batch.bytes
+                        // Newer batches may have filled the queue during this request.
+                        // The retry is the oldest, so only it can need eviction.
+                        evicted = evictOldestIfFull() != null
+                    }
+                    scheduleRetry(next)
+                    if (requeue && !evicted) return
                 }
+                batch.spoolFile
             }
             done?.delete()
-            if (gen == generation && retryAfterMs != null) {
-                scheduleRetry(retryAfterMs)
-                return
-            }
+            if (evicted) failedNow()
         }
     }
 
@@ -288,8 +332,8 @@ internal class RecordingsTransport(
         if (dropped > 0) failedNow()
     }
 
-    /** Returns null when the batch is done (sent or given up), else how long to wait before retrying. */
-    private fun post(batch: Batch): Long? {
+    /** Returns the delay before the next request, if any. */
+    private fun post(batch: Batch): Retry? {
         batch.attempts++
         val body = try {
             bodyOf(batch)
@@ -299,6 +343,8 @@ internal class RecordingsTransport(
             failedNow()
             return null
         }
+        // Compression runs outside the lock. The user can revoke capture while it runs.
+        synchronized(lock) { if (inFlight !== batch) return null }
         val response = try {
             http.post(
                 url,
@@ -338,13 +384,15 @@ internal class RecordingsTransport(
         return encoded
     }
 
-    private fun retryDelay(batch: Batch, requestedMs: Long?): Long? {
-        if (batch.attempts > retryDelaysMs.size) {
+    private fun retryDelay(batch: Batch, requestedMs: Long?): Retry? {
+        // Retry-After also covers the next batch if this was the last attempt.
+        val requeue = batch.attempts <= retryDelaysMs.size
+        if (!requeue) {
             synchronized(lock) { failed += batch.count }
             failedNow()
-            return null
+            if (requestedMs == null) return null
         }
-        return requestedMs ?: retryDelaysMs[batch.attempts - 1]
+        return Retry(requestedMs ?: retryDelaysMs[batch.attempts - 1], fromServer = requestedMs != null, requeue = requeue)
     }
 
     /**
@@ -370,7 +418,9 @@ internal class RecordingsTransport(
                 if (batch.spoolFile != null) continue
                 try {
                     val body = batch.body ?: encode(batch.segments ?: emptyList())
-                    val file = File(dir, "${scheduler.now()}-${spoolSequence++}-${batch.count}$SPOOL_SUFFIX")
+                    val mask = if (batch.privacy.maskAllInputs) "masked" else "unmasked"
+                    val name = "${scheduler.now()}-${spoolSequence++}-${batch.count}-$mask-${batch.privacy.images.wire}"
+                    val file = File(dir, name + SPOOL_SUFFIX)
                     val tmp = File(file.path + ".tmp")
                     FileOutputStream(tmp).use { out ->
                         out.write(body)
@@ -398,7 +448,7 @@ internal class RecordingsTransport(
      * half-written files are removed. Blocks on disk; runs once per
      * transport.
      */
-    fun loadSpooled(allowed: () -> Boolean = { true }) {
+    fun loadSpooled(allowed: (ReplayPrivacy) -> Boolean = { true }) {
         val dir = spoolDirectory ?: return
         val discarded: Boolean
         val fromGeneration = synchronized(lock) {
@@ -413,7 +463,7 @@ internal class RecordingsTransport(
             null
         } ?: return
         val now = scheduler.now()
-        class Spooled(val file: File, val timeMs: Long, val seq: Long, val count: Int)
+        class Spooled(val file: File, val timeMs: Long, val seq: Long, val count: Int, val privacy: ReplayPrivacy)
 
         val found = ArrayList<Spooled>()
         for (file in files) {
@@ -433,11 +483,26 @@ internal class RecordingsTransport(
                 file.delete()
                 continue
             }
-            found.add(Spooled(file, t, seq, count))
+            val privacy = when (parts.size) {
+                // Older versions saved no policy. The clip could contain both text and pictures.
+                3 -> ReplayPrivacy(false, TracewayImagePolicy.ALWAYS)
+                5 -> {
+                    val images = TracewayImagePolicy.from(parts[4])
+                    if (images != null && (parts[3] == "masked" || parts[3] == "unmasked")) {
+                        ReplayPrivacy(parts[3] == "masked", images)
+                    } else null
+                }
+                else -> null
+            }
+            if (privacy == null) {
+                file.delete()
+                continue
+            }
+            found.add(Spooled(file, t, seq, count, privacy))
         }
         found.sortWith(compareBy<Spooled>({ it.timeMs }, { it.seq }))
         for (s in found) {
-            if (discarded || !allowed()) {
+            if (discarded || !allowed(s.privacy)) {
                 s.file.delete()
                 continue
             }
@@ -450,7 +515,7 @@ internal class RecordingsTransport(
                 s.file.delete()
                 continue
             }
-            enqueue(Batch(null, body, s.count, body.size.toLong(), s.file), fromGeneration)
+            enqueue(Batch(null, body, s.count, body.size.toLong(), s.privacy, s.file), fromGeneration)
         }
         if (found.isNotEmpty()) kick()
     }

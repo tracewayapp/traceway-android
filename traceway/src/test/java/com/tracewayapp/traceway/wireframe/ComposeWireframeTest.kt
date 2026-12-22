@@ -41,18 +41,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -198,6 +201,26 @@ class ComposeWireframeTest {
         assertTrue("the bar at a quarter", all.any { it.startsWith("width:25%;height:100%;") })
         assertTrue("the slider's thumb", all.any { it.contains("width:20px;height:20px;border-radius:50%;") })
         assertTrue("an indeterminate ring", all.any { it.contains("border-radius:50%;border:") })
+    }
+
+    @Test
+    fun controlsFollowTheDirectionOfTheirComposeSubtree() {
+        val s = compose {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Column {
+                    Switch(checked = true, onCheckedChange = {})
+                    Slider(value = 0.25f, onValueChange = {}, modifier = Modifier.width(300.dp))
+                    LinearProgressIndicator(progress = { 0.25f }, modifier = Modifier.width(200.dp))
+                }
+            }
+        }
+        val screen = s.screen()
+        val toggle = allNodes(screen).single { style(it).contains("width:52px;height:32px;border-radius:16px;") }
+        assertEquals(4f, styleNumber(toggle.children.single(), "left"), 0.1f)
+        val thumb = allNodes(screen).single { style(it).contains("width:20px;height:20px;border-radius:50%;") }
+        assertTrue("the slider starts at the right", styleNumber(thumb, "left") > 150f)
+        val bar = styles(screen).single { it.startsWith("width:25%;height:100%;") }
+        assertTrue(bar, bar.contains("left:75%;"))
     }
 
     @Test

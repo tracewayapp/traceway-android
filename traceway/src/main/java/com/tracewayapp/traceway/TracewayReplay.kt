@@ -175,7 +175,8 @@ object TracewayReplay {
      * none (the previous one ended). When the id changes, a streaming
      * session's last seconds are uploaded as its last segment. The segments
      * of a session are numbered from 0, and go on where they stopped when
-     * the same id is set again after a restart of the app.
+     * the same id is set again after a restart of the app. If that
+     * counter is damaged, streaming waits for a new id.
      */
     @JvmStatic
     fun setSession(sessionId: String?) = guarded("TracewayReplay.setSession") { engine?.setSession(sessionId) }
@@ -209,8 +210,9 @@ object TracewayReplay {
      * when one is given, else part of the session. Returns false when no
      * clip can be made (replay is off, nothing was recorded, or neither a
      * session nor an exception to attach it to). With [sync] the clip is
-     * assembled on the calling thread and written to disk before this
-     * returns, for a process about to die; the next [start] sends it. In
+     * assembled on the calling thread and saved for the next [start].
+     * The next call to [apply] determines which saved clips can be sent.
+     * If the clip cannot be saved, the engine tries a live upload. In
      * the first moments after [start], while the engine's state is being
      * read, no clip is made.
      */

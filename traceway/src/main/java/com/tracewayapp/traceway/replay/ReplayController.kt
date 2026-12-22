@@ -55,8 +55,13 @@ internal class ReplayController(
     private var maxAgeMs = 600_000L
 
     /** What the frames held were recorded with: the strictest until [apply] says otherwise. */
-    private var maskAllInputs = true
-    private var images = TracewayImagePolicy.OFF
+    private var privacy = ReplayPrivacy()
+    private var initialPrivacy: ReplayPrivacy? = null
+
+    /** A later relaxation while the disk reader waits cannot reinstate clips refused at startup. */
+    fun permitsRecovery(recordedWith: ReplayPrivacy): Boolean =
+        (initialPrivacy ?: privacy).permits(recordedWith) && privacy.permits(recordedWith)
+
     private var segmentTimer: Cancellable? = null
     private var timerGeneration = 0
 
@@ -78,7 +83,11 @@ internal class ReplayController(
 
     fun attach(source: ReplaySource?) {
         val previous = this.source
-        if (previous != null && previous !== source) previous.stop()
+        if (previous != null && previous !== source) {
+            // A detached recorder can miss a policy change before it returns.
+            previous.stop()
+            previous.clearBuffer()
+        }
         if (source == null) stopTimer()
         this.source = source
         sync()
@@ -100,18 +109,19 @@ internal class ReplayController(
         images: TracewayImagePolicy = TracewayImagePolicy.OFF,
     ) {
         this.maxAgeMs = maxAgeMs
-        val stricter = (maskAllInputs && !this.maskAllInputs) || images.ordinal < this.images.ordinal
-        this.maskAllInputs = maskAllInputs
-        this.images = images
-        if (stricter) {
-            // Typed text or pictures the settings no longer allow: the frames held go, and so do the clips
-            // waiting to be sent, spooled ones too. A clip being assembled sees the transport's discard.
-            source?.clearBuffer()
+        val next = ReplayPrivacy(maskAllInputs, images)
+        if (initialPrivacy == null) initialPrivacy = next
+        val stricter = !next.permits(privacy)
+        privacy = next
+        if (stricter || mode == Mode.OFF) {
+            // Revoke pending clips even if the disk reader has not started yet. Attaching
+            // a source before the first policy arrives is not itself a revocation.
             transport.discard(unloadedSpool = true)
+            if (mode != Mode.OFF) source?.clearBuffer()
         }
         val effective = if (mode == Mode.STREAM && !sessionSampled) Mode.BUFFER else mode
         val previous = this.mode
-        if (previous == Mode.STREAM && effective != Mode.STREAM && sessionId() == streamSession) {
+        if (previous == Mode.STREAM && effective == Mode.BUFFER && sessionId() == streamSession) {
             // What was recorded since the last segment still belongs to the
             // session that was streaming. A session that started since, and
             // does not stream (it is outside the sample), uploads nothing.
@@ -138,7 +148,6 @@ internal class ReplayController(
         if (mode == Mode.OFF) {
             if (source?.isRunning == true) source.stop()
             source?.clearBuffer()
-            transport.discard()
             sessionCursor = null
             streamed = false
             return
@@ -266,6 +275,7 @@ internal class ReplayController(
         // budget of the session it happened in.
         val budgetSession = session ?: sessionId()
         val discards = transport.discards
+        val recordedWith = privacy
         synchronized(encodeLock) { encoding++ }
         val work = {
             try {
@@ -283,8 +293,11 @@ internal class ReplayController(
                         approxBytes = clip.approxBytes,
                     )
                     if (budget.admit(budgetSession, 256 + segment.bytes, clip.events.size, pictures)) {
+                        // Persist the next index before uploading or spooling this segment. If the process
+                        // dies before the delayed state write, the next run could overwrite it.
+                        if (index != null) budget.store?.flush()
                         // Not queued when what was recorded was discarded while it was assembled.
-                        transport.send(listOf(segment), discards)
+                        transport.send(listOf(segment), discards, recordedWith)
                     }
                 }
             } catch (_: Throwable) {

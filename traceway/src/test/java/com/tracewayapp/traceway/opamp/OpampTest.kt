@@ -391,6 +391,19 @@ class OpampTest {
     }
 
     @Test
+    fun hugeRetryAfterDoesNotOverflowToAShortPollInterval() {
+        val c = client { _, index ->
+            if (index == 0) status(503, mapOf("retry-after" to "9223372036854776")) else status(401)
+        }
+        c.start()
+        scheduler.advance(86_399_999)
+        assertEquals(1, requests.size)
+        scheduler.advance(1)
+        assertEquals(2, requests.size)
+        c.stop()
+    }
+
+    @Test
     fun `backs off instead of polling again after a server error`() {
         val c = client { _, _ -> status(503, mapOf("retry-after" to "60")) }
         c.start()

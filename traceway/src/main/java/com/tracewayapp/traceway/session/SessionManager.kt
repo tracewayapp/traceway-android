@@ -7,6 +7,12 @@ import com.tracewayapp.traceway.internal.asJsonObject
 import com.tracewayapp.traceway.internal.asLongExact
 import com.tracewayapp.traceway.persistence.StateStore
 
+/** Recordings are keyed by session and int32 index. Guessing zero for a damaged counter overwrites the first file. */
+internal fun restoredSegmentIndex(stored: Map<String, Any?>): Int? {
+    val index = stored["segmentIndex"].asLongExact() ?: return null
+    return if (index in 0L until Int.MAX_VALUE.toLong()) index.toInt() else null
+}
+
 internal class SessionInfo(
     val id: String,
     val startedAtMs: Long,
@@ -40,6 +46,7 @@ internal class SessionManager(
     val maxDurationMs: Long = DEFAULT_MAX_DURATION_MS,
     /** Runs the periodic check; the client passes one that takes its lock. */
     private val locked: (() -> Unit) -> Unit = { it() },
+    private val reportingEnabled: () -> Boolean = { true },
     private val now: () -> Long = scheduler::now,
 ) {
     companion object {
@@ -57,6 +64,7 @@ internal class SessionManager(
     private var timer: Cancellable? = null
     private var generation = 0
     private var started = false
+    private var unreported = false
 
     val current: SessionInfo? get() = session
     val currentId: String? get() = session?.id
@@ -75,12 +83,13 @@ internal class SessionManager(
         scheduleCheck(++generation)
     }
 
-    fun stop() {
+    /** A clean shutdown has already reported the end, but a quick restart can still resume. */
+    fun stop(ended: Boolean = false) {
         started = false
         generation++
         timer?.cancel()
         timer = null
-        persist()
+        persist(ended)
         session = null
     }
 
@@ -141,7 +150,7 @@ internal class SessionManager(
         val idle = now - lastActivityMs >= inactivityMs
         val tooLong = now - current.startedAtMs >= maxDurationMs
         if (!idle && !tooLong) return
-        val endedAt = if (idle) lastActivityMs else now
+        val endedAt = if (idle) lastActivityMs else current.startedAtMs + maxDurationMs
         session = null
         saved = null
         store.set(STORE_KEY, null)
@@ -150,25 +159,35 @@ internal class SessionManager(
 
     private fun open(background: Boolean = false) {
         val now = now()
+        unreported = !reportingEnabled()
         val stored = store.get(STORE_KEY).asJsonObject()
         var resumed: SessionInfo? = null
         var resumedActivity = now
+        // onStart saves a fresh event when reporting is enabled. Reusing the
+        // old event on resume could close it later with opted-out activity.
         saved = null
-        if (stored != null) {
+        // Keep correlation while reporting is off, but never backdate a
+        // newly reported session to a launch that did not send a start.
+        if (stored != null && (unreported || stored["unreported"] != true)) {
             val id = stored["id"] as? String
             val startedAt = stored["startedAtMs"].asLongExact()
             val lastActivity = stored["lastActivityMs"].asLongExact()
-            if (id != null && startedAt != null && lastActivity != null) {
-                if (now - lastActivity < inactivityMs && now - startedAt < maxDurationMs) {
+            // After a clock correction a stored session may be in the future.
+            if (!id.isNullOrEmpty() && startedAt != null && startedAt >= 0 &&
+                lastActivity != null && lastActivity in startedAt..now
+            ) {
+                val index = restoredSegmentIndex(stored)
+                if (index != null && now - lastActivity < inactivityMs && now - startedAt < maxDurationMs) {
                     resumed = SessionInfo(id, startedAt)
-                    resumedActivity = minOf(lastActivity, now)
-                    segmentIndex = stored["segmentIndex"].asLongExact()?.toInt()?.coerceAtLeast(0) ?: 0
-                    saved = stored["attributes"].asJsonObject()
+                    resumedActivity = lastActivity
+                    segmentIndex = index
                 } else {
                     // Left open by a run that was killed: it ends where it stopped, before its successor starts.
                     store.set(STORE_KEY, null)
-                    val ended = SessionInfo(id, startedAt, earlierRun = true, saved = stored["attributes"].asJsonObject())
-                    onEnd(ended, minOf(lastActivity, startedAt + maxDurationMs).coerceAtLeast(startedAt))
+                    if (stored["ended"] != true) {
+                        val ended = SessionInfo(id, startedAt, earlierRun = true, saved = stored["attributes"].asJsonObject())
+                        onEnd(ended, minOf(lastActivity, startedAt + maxDurationMs))
+                    }
                 }
             }
         }
@@ -183,7 +202,7 @@ internal class SessionManager(
         onStart(next, resumed != null)
     }
 
-    private fun persist() {
+    private fun persist(ended: Boolean = false) {
         val current = session ?: return
         lastPersistMs = now()
         store.set(
@@ -194,6 +213,8 @@ internal class SessionManager(
                 "lastActivityMs" to lastActivityMs,
                 "segmentIndex" to segmentIndex,
                 "attributes" to saved,
+                "ended" to ended,
+                "unreported" to unreported,
             ),
         )
     }

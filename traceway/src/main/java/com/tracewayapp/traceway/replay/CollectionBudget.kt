@@ -68,15 +68,20 @@ internal class CollectionBudget(
     store: StateStore? = null,
     val maxImageBytes: Long = DEFAULT_MAX_IMAGE_BYTES,
 ) {
-    private var sessionId: String? = null
-    private var bytes = 0L
-    private var events = 0L
-    private var dropped = 0L
-    private var imageBytes = 0L
+    private class Usage(val id: String?) {
+        var bytes = 0L
+        var events = 0L
+        var dropped = 0L
+        var imageBytes = 0L
+        val countedPictures = HashSet<String>()
+    }
 
-    /** The pictures counted for the session in this run, by the name the recorder gives each (never used twice). */
-    private val countedPictures = HashSet<String>()
-    private var loaded = false
+    // The last segment of the previous session can finish after the next
+    // one starts. Only the current session owns the persisted counters.
+    private var current: Usage? = null
+    private var previous: Usage? = null
+    private val unscoped = Usage(null)
+    private var managed = false
 
     /** Called (without the budget's lock) when a segment was refused: the session used its budget. */
     @Volatile
@@ -88,7 +93,9 @@ internal class CollectionBudget(
             synchronized(this) {
                 field = value
                 // Counts saved for the session are read from the new store.
-                loaded = false
+                current = null
+                previous = null
+                managed = false
             }
         }
 
@@ -102,26 +109,30 @@ internal class CollectionBudget(
      */
     fun admit(sessionId: String?, bytes: Long, events: Int = 1, pictures: ClipPictures? = null): Boolean {
         val admitted = synchronized(this) {
-            switchTo(sessionId)
-            if (this.bytes + bytes > maxBytes || this.events + events > maxEvents) {
-                dropped += events
-                save()
+            val usage = find(sessionId) ?: if (!managed && sessionId != null) select(sessionId) else null
+            if (usage == null) {
+                // Older than the previous session: its remaining allowance is unknown.
+                false
+            } else if (bytes > maxBytes - usage.bytes || events > maxEvents - usage.events) {
+                // A corrupt saved counter must never wrap into a negative count.
+                if (events <= Long.MAX_VALUE - usage.dropped) usage.dropped += events
+                save(usage)
                 false
             } else {
-                this.bytes += bytes
-                this.events += events
+                usage.bytes += bytes
+                usage.events += events
                 if (pictures != null) {
                     for ((name, picture) in pictures.new) {
-                        if (name in countedPictures) continue
-                        if (imageBytes + picture.bytes > maxImageBytes) {
+                        if (name in usage.countedPictures) continue
+                        if (picture.bytes > maxImageBytes - usage.imageBytes) {
                             for (leaveOut in picture.leaveOut) leaveOut()
                             continue
                         }
-                        countedPictures.add(name)
-                        imageBytes += picture.bytes
+                        usage.countedPictures.add(name)
+                        usage.imageBytes += picture.bytes
                     }
                 }
-                save()
+                save(usage)
                 true
             }
         }
@@ -134,32 +145,48 @@ internal class CollectionBudget(
         return admitted
     }
 
+    /** The session manager selects the active session before any capture. */
+    @Synchronized
+    fun use(sessionId: String) {
+        managed = true
+        select(sessionId)
+    }
+
+    private fun select(id: String): Usage {
+        current?.takeIf { it.id == id }?.let { return it }
+        val next = previous?.takeIf { it.id == id } ?: read(id)
+        previous = current
+        current = next
+        return next
+    }
+
+    private fun find(id: String?): Usage? = when (id) {
+        null -> unscoped
+        current?.id -> current
+        previous?.id -> previous
+        else -> null
+    }
+
+    private fun counts(id: String?): Usage = find(id) ?: read(id)
+
     /** Whether [sessionId] may still record a new picture: the pictures it uploaded are under its image budget. */
     @Synchronized
-    fun hasImageRoom(sessionId: String?): Boolean {
-        switchTo(sessionId)
-        return imageBytes < maxImageBytes
-    }
+    fun hasImageRoom(sessionId: String?): Boolean = counts(sessionId).imageBytes < maxImageBytes
 
     /** What a clip of [sessionId] that is started now may carry in pictures. */
     @Synchronized
     fun pictures(sessionId: String?): ClipPictures {
-        switchTo(sessionId)
-        return ClipPictures(HashSet(countedPictures), maxImageBytes - imageBytes)
+        val usage = counts(sessionId)
+        return ClipPictures(HashSet(usage.countedPictures), maxImageBytes - usage.imageBytes)
     }
 
-    private fun switchTo(sessionId: String?) {
-        if (loaded && sessionId == this.sessionId) return
-        loaded = true
-        if (sessionId != this.sessionId) countedPictures.clear()
-        this.sessionId = sessionId
-        bytes = 0
-        events = 0
-        dropped = 0
-        imageBytes = 0
-        val saved = store?.get(STORE_KEY).asJsonObject()
-        if (saved != null && sessionId != null && saved["sessionId"] == sessionId) {
-            fun read(key: String): Long = saved[key].asLongExact()?.takeIf { it >= 0 } ?: 0L
+    private fun read(id: String?): Usage = saved(id) ?: Usage(id)
+
+    private fun saved(id: String?): Usage? {
+        val saved = store?.get(STORE_KEY).asJsonObject() ?: return null
+        if (id == null || saved["sessionId"] != id) return null
+        fun read(key: String): Long = saved[key].asLongExact()?.takeIf { it >= 0 } ?: 0L
+        return Usage(id).apply {
             bytes = read("bytes")
             events = read("events")
             dropped = read("dropped")
@@ -167,55 +194,37 @@ internal class CollectionBudget(
         }
     }
 
-    private fun save() {
-        val id = sessionId ?: return
+    private fun save(usage: Usage) {
+        if (usage !== current) return
         store?.set(
             STORE_KEY,
-            linkedMapOf("sessionId" to id, "bytes" to bytes, "events" to events, "dropped" to dropped, "imageBytes" to imageBytes),
+            linkedMapOf(
+                "sessionId" to usage.id, "bytes" to usage.bytes, "events" to usage.events,
+                "dropped" to usage.dropped, "imageBytes" to usage.imageBytes,
+            ),
         )
     }
 
     /** Whether [sessionId] has uploaded any replay. */
     @Synchronized
-    fun hasUploaded(sessionId: String): Boolean {
-        switchTo(sessionId)
-        return events > 0
-    }
+    fun hasUploaded(sessionId: String): Boolean = counts(sessionId).events > 0
 
-    /**
-     * The counts the store holds for [sessionId], as session event
-     * attributes, or null when it holds another session's: what an earlier
-     * run counted for a session it left open. Does not change the session
-     * counted.
-     */
+    /** Counts an earlier run saved for [sessionId], if any. Does not change the active session. */
     @Synchronized
-    fun savedSnapshot(sessionId: String): Map<String, Long>? {
-        val saved = store?.get(STORE_KEY).asJsonObject() ?: return null
-        if (saved["sessionId"] != sessionId) return null
-        fun read(key: String): Long = saved[key].asLongExact()?.takeIf { it >= 0 } ?: 0L
-        return linkedMapOf(
-            "traceway.collection.bytes" to read("bytes"),
-            "traceway.collection.events" to read("events"),
-            "traceway.collection.dropped" to read("dropped"),
-            "traceway.collection.max_bytes" to maxBytes,
-            "traceway.collection.max_events" to maxEvents,
-            "traceway.replay.image_bytes" to read("imageBytes"),
-        )
-    }
+    fun savedSnapshot(sessionId: String): Map<String, Long>? = saved(sessionId)?.snapshot()
 
     /** The counts of [sessionId], as session event attributes. */
     @Synchronized
-    fun snapshot(sessionId: String?): Map<String, Long> {
-        switchTo(sessionId)
-        return linkedMapOf(
-            "traceway.collection.bytes" to bytes,
-            "traceway.collection.events" to events,
-            "traceway.collection.dropped" to dropped,
-            "traceway.collection.max_bytes" to maxBytes,
-            "traceway.collection.max_events" to maxEvents,
-            "traceway.replay.image_bytes" to imageBytes,
-        )
-    }
+    fun snapshot(sessionId: String?): Map<String, Long> = counts(sessionId).snapshot()
+
+    private fun Usage.snapshot() = linkedMapOf(
+        "traceway.collection.bytes" to bytes,
+        "traceway.collection.events" to events,
+        "traceway.collection.dropped" to dropped,
+        "traceway.collection.max_bytes" to maxBytes,
+        "traceway.collection.max_events" to maxEvents,
+        "traceway.replay.image_bytes" to imageBytes,
+    )
 
     companion object {
         private const val STORE_KEY = "budget"

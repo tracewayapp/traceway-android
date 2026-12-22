@@ -19,8 +19,8 @@ import com.tracewayapp.traceway.internal.HttpTransport
 import com.tracewayapp.traceway.internal.NetworkState
 import com.tracewayapp.traceway.internal.TaskScheduler
 import com.tracewayapp.traceway.internal.asJsonObject
-import com.tracewayapp.traceway.internal.asLongExact
 import com.tracewayapp.traceway.persistence.StateStore
+import com.tracewayapp.traceway.session.restoredSegmentIndex
 import com.tracewayapp.traceway.wireframe.CapturePacer
 import com.tracewayapp.traceway.wireframe.CaptureThread
 import com.tracewayapp.traceway.wireframe.ImageBudget
@@ -253,7 +253,7 @@ internal class ReplayEngine(
         if (next != previous) {
             // Cut while the counter is still the ended session's.
             if (previous != null) replay.onSessionEnd(previous)
-            sessionId = next
+            sessionId = null
             if (next != null) startSession(next)
         }
     }
@@ -261,10 +261,11 @@ internal class ReplayEngine(
     private fun startSession(id: String) {
         val stored = store.get(KEY_SESSION).asJsonObject()
         segmentIndex = if (stored != null && stored["id"] == id) {
-            stored["segmentIndex"].asLongExact()?.toInt()?.coerceAtLeast(0) ?: 0
+            restoredSegmentIndex(stored) ?: return
         } else {
             0
         }
+        sessionId = id
         saveSession()
         // Its pictures are recorded again, against its own image budget.
         (source as? WireframeRecorder)?.let {
@@ -273,7 +274,7 @@ internal class ReplayEngine(
         }
         replay.onSessionStart()
         // The budget counts for this session from here on, with what an earlier run counted for it.
-        replay.budget.snapshot(id)
+        replay.budget.use(id)
     }
 
     fun apply(mode: Mode, maxAgeMs: Long, sessionSampled: Boolean, maskAllInputs: Boolean, images: TracewayImagePolicy) = whenLoaded {
@@ -285,27 +286,35 @@ internal class ReplayEngine(
             it.images?.policy = images
         }
         replay.apply(mode, maxAgeMs = maxAgeMs, sessionSampled = sessionSampled, maskAllInputs = maskAllInputs, images = images)
-        if (mode != Mode.OFF && !spoolLoaded) {
+        if (!spoolLoaded) {
             spoolLoaded = true
-            // Clips a dying process spooled last run go now that replay is on, off this thread: reading them can take a while.
-            scheduler.io { if (!stopped) recordings.loadSpooled { replay.mode != Mode.OFF } }
+            // Read even when replay is off so the revoked files are gone at the next start.
+            scheduler.io {
+                if (!stopped) recordings.loadSpooled { recordedWith ->
+                    synchronized(lock) {
+                        !stopped && replay.mode != Mode.OFF && replay.permitsRecovery(recordedWith)
+                    }
+                }
+            }
         }
     }
 
     fun flush(lookbackMs: Long, exceptionId: String?, sync: Boolean): Boolean {
         // A clip for a process about to die is written to disk below, whatever the server answered last.
         if (sync) recordings.keepForSpool = true
-        try {
-            val flushed = synchronized(lock) {
+        val flushed = try {
+            val made = synchronized(lock) {
                 if (stopped || !loaded) return false
                 replay.flush(lookbackMs, exceptionId?.takeIf { it.isNotEmpty() }, sync = sync)
             }
-            // The process may not live to send it: the clip assembled above is on disk before this returns.
-            if (flushed && sync) recordings.spool()
-            return flushed
+            if (made && sync) recordings.spool()
+            made
         } finally {
             if (sync) recordings.keepForSpool = false
         }
+        // A failed disk write leaves no copy for the next run. Give the worker a chance to send it.
+        if (sync && flushed && directory != null && recordings.hasUnspooled) recordings.flush()
+        return flushed
     }
 
     fun setScreenName(name: String?) {

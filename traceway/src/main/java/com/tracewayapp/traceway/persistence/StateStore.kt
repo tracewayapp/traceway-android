@@ -61,19 +61,19 @@ internal class StateStore(
 
     /** Writes now, on the calling thread. */
     fun flush() {
-        val body: String
-        synchronized(lock) {
-            writeTimer?.cancel()
-            writeTimer = null
-            val f = file ?: return
-            val out = LinkedHashMap<String, Any?>(values)
-            if (destination != null) out["destination"] = destination
-            body = Json.stringify(out)
-            f.parentFile?.mkdirs()
-        }
+        val f = file ?: return
+        // Take the snapshot in write order. A delayed writer must never
+        // replace a newer segment counter with an older snapshot.
         synchronized(fileLock) {
             try {
-                val f = file ?: return
+                val body = synchronized(lock) {
+                    writeTimer?.cancel()
+                    writeTimer = null
+                    val out = LinkedHashMap<String, Any?>(values)
+                    if (destination != null) out["destination"] = destination
+                    Json.stringify(out)
+                }
+                f.parentFile?.mkdirs()
                 val tmp = File(f.path + ".tmp")
                 tmp.writeText(body, Charsets.UTF_8)
                 if (!tmp.renameTo(f)) {

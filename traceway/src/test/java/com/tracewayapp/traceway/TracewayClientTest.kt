@@ -741,10 +741,26 @@ class TracewayClientTest {
     }
 
     @Test
+    fun removingMaskingDuringStartupCannotRestoreASavedClipRefusedAtLaunch() {
+        val state = tmp.newFolder("replay")
+        val spool = File(recoveryDirectory(state), "recordings").apply { mkdirs() }
+        val file = File(spool, "${scheduler.now()}-0-1-unmasked-off.json.gz").apply { writeBytes(byteArrayOf(1)) }
+        scheduler.ioInline = false
+        val client = start(TracewayOptions(screenCapture = true), stateDir = state)
+        remoteDocument = """{"schemaVersion":1,"replay":{"maskAllInputs":false}}"""
+        scheduler.ioInline = true
+        client.refreshConfig()
+        scheduler.runIo()
+        client.flush(2000)
+        assertTrue(http.to(RECORDINGS_URL).isEmpty())
+        assertFalse(file.exists())
+    }
+
+    @Test
     fun stricterMaskingDropsTheClipsNotSentYetSpooledOnesIncluded() {
         val state = tmp.newFolder("replay")
         val spool = File(recoveryDirectory(state), "recordings").apply { mkdirs() }
-        val spooled = File(spool, "${scheduler.now()}-0-1.json.gz").apply { writeBytes(byteArrayOf(1)) }
+        val spooled = File(spool, "${scheduler.now()}-0-1-unmasked-wifi.json.gz").apply { writeBytes(byteArrayOf(1)) }
         // The server is down for replays: clips wait for a retry.
         http.handler = { request -> if (request.url == RECORDINGS_URL) HttpResponse(503) else serve(request) }
         val client = start(TracewayOptions(screenCapture = true, collection = unmasked), stateDir = state)
@@ -1030,6 +1046,30 @@ class TracewayClientTest {
     private fun uploadedSegments() = http.to(RECORDINGS_URL).flatMap { com.tracewayapp.traceway.replay.segmentsOf(it) }
 
     @Test
+    fun backgroundRetriesQueuedReplayAfterTheNetworkRecovers() {
+        val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(21_000)
+        val first = uploadedSegments()
+        assertEquals(2, first.size)
+
+        // The next segment and its 5- and 30-second retries all hit the outage.
+        // The two-minute retry would be too late if the app dies after Home.
+        http.handler = { request -> if (request.url == RECORDINGS_URL) HttpResponse(0) else serve(request) }
+        scheduler.advance(45_000)
+        assertEquals(5, http.to(RECORDINGS_URL).size)
+        http.clear()
+        http.handler = { request -> serve(request) }
+        scheduler.advance(60_000)
+        client.simulateLifecycle(foreground = false)
+
+        // No explicit client.flush() or shutdown. Only the lifecycle can send these.
+        val delivered = first + uploadedSegments()
+        assertEquals((0L..12L).toList(), delivered.map { it["segmentIndex"] })
+        assertEquals(com.tracewayapp.traceway.internal.Rfc3339.format(scheduler.now()), delivered.last()["endedAt"])
+    }
+
+    @Test
     fun shutdownUploadsAStreamingSessionsLastSeconds() {
         val client = start(TracewayOptions(screenCapture = true, recordAllSessions = true))
         val source = FakeReplaySource()
@@ -1064,6 +1104,51 @@ class TracewayClientTest {
         next.setReplaySource(FakeReplaySource())
         next.flush(2000)
         assertTrue("and go up at the next start", uploadedEvents(session) > 0)
+    }
+
+    @Test
+    fun aCrashClipRecordedWithUnmaskedInputsDoesNotSurviveStricterSettingsAtLaunch() {
+        checkCrashRecoveryPrivacy(mapOf("maskAllInputs" to false), mapOf("maskAllInputs" to true))
+    }
+
+    @Test
+    fun aCrashClipRecordedWithPicturesDoesNotSurviveStricterSettingsAtLaunch() {
+        checkCrashRecoveryPrivacy(mapOf("images" to "always"), mapOf("images" to "off"))
+    }
+
+    private fun checkCrashRecoveryPrivacy(before: Map<String, Any>, after: Map<String, Any>) {
+        fun options(settings: Map<String, Any>) =
+            TracewayOptions(screenCapture = true, collection = mapOf("replay" to settings))
+        val state = tmp.newFolder("replay")
+        val client = start(options(before), stateDir = state)
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(1000)
+        http.handler = { HttpResponse(0) }
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("before settings changed"))
+        TracewayClient.killForTest()
+        val spool = File(recoveryDirectory(state), "recordings")
+        assertTrue("the crash saved the clip", spool.listFiles().orEmpty().isNotEmpty())
+
+        http.handler = { request -> serve(request) }
+        http.clear()
+        val next = start(options(after), stateDir = state, scheduler = ManualScheduler(nowMs = scheduler.now() + 1000))
+        next.flush(2000)
+        assertTrue("a previous clip is subject to the new policy", http.to(RECORDINGS_URL).isEmpty())
+        assertTrue("discarded clips cannot be retried", spool.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun aCrashSendsItsClipWhenTheRecordingDirectoryIsUnwritable() {
+        val state = tmp.newFolder("replay")
+        val client = start(TracewayOptions(screenCapture = true), stateDir = state, inMemory = false)
+        val spool = File(recoveryDirectory(state), "recordings")
+        spool.deleteRecursively()
+        spool.parentFile!!.mkdirs()
+        spool.writeText("a file where the directory should be")
+        client.setReplaySource(FakeReplaySource())
+        scheduler.advance(1000)
+        client.simulateCrash(Thread.currentThread(), IllegalStateException("fatal"))
+        assertEquals(1, uploadedSegments().count { it.containsKey("exceptionId") })
     }
 
     @Test
@@ -1142,6 +1227,128 @@ class TracewayClientTest {
     }
 
     @Test
+    fun shutdownEndsAnExpiredSessionAtItsLastActivityBeforeTheNextTimerTick() {
+        val client = start(TracewayOptions(sessionTimeoutMs = 1000, remoteConfig = false))
+        val session = client.currentSessionId!!
+        val lastActivity = scheduler.now()
+        scheduler.advance(1500)
+        client.shutdown(2000)
+        val end = named("session.end").single()
+        assertEquals(session, end.attr("session.id"))
+        assertEquals(lastActivity, end.timestampEpochNanos / 1_000_000)
+    }
+
+    @Test
+    fun aCleanShutdownDoesNotReportTheSessionEndAgainOnALaterLaunch() {
+        val dir = tmp.newFolder("state")
+        val first = start(stateDir = dir)
+        val session = first.currentSessionId!!
+        first.shutdown(2000)
+        assertEquals(session, named("session.end").single().attr("session.id"))
+
+        val later = ManualScheduler(nowMs = scheduler.now() + 16 * 60_000)
+        val second = start(stateDir = dir, scheduler = later)
+        second.flush(2000)
+        assertTrue(second.currentSessionId != session)
+        assertEquals(1, named("session.end").count { it.attr("session.id") == session })
+    }
+
+    @Test
+    fun flushingUpdatesTheSessionWhenOnlyTheUserChanged() {
+        val client = start(TracewayOptions(screenCapture = false, remoteConfig = false))
+        val session = client.currentSessionId!!
+        client.setAttribute("user.id", "ada")
+        client.setAttribute("plan", "basic")
+        client.flush(2000)
+        client.flush(2000)
+        val signedIn = named("traceway.session.update").single()
+        assertEquals(session, signedIn.attr("session.id"))
+        assertEquals("ada", signedIn.attr("user.id"))
+        assertEquals("basic", signedIn.attr("plan"))
+
+        client.removeAttribute("user.id")
+        client.flush(2000)
+        val updates = named("traceway.session.update")
+        assertEquals(2, updates.size)
+        assertNull(updates.last().attr("user.id"))
+        assertEquals("basic", updates.last().attr("plan"))
+    }
+
+    @Test
+    fun enablingSessionRecordsDoesNotReportAnEarlierOptedOutSession() {
+        val dir = tmp.newFolder("no-session-records")
+        val first = start(TracewayOptions(sessions = false, remoteConfig = false), stateDir = dir)
+        val unreported = first.currentSessionId!!
+        first.flush(2000)
+        TracewayClient.killForTest()
+
+        val later = ManualScheduler(nowMs = scheduler.now() + 16 * 60_000)
+        start(TracewayOptions(remoteConfig = false), stateDir = dir, scheduler = later).flush(2000)
+        assertTrue(named("session.end").none { it.attr("session.id") == unreported })
+        assertEquals(1, named("session.start").size)
+    }
+
+    @Test
+    fun resumingWithReportingOffDoesNotLaterReportTheOptedOutActivity() {
+        val dir = tmp.newFolder("resumed-without-session-records")
+        val options = TracewayOptions(remoteConfig = false, attributes = mapOf("user.id" to "ada"))
+        val first = start(options, stateDir = dir)
+        val session = first.currentSessionId!!
+        first.flush(2000)
+        TracewayClient.killForTest()
+
+        val soon = ManualScheduler(nowMs = scheduler.now() + 60_000)
+        val second = start(TracewayOptions(sessions = false, remoteConfig = false), stateDir = dir, scheduler = soon)
+        assertEquals(session, second.currentSessionId)
+        second.flush(2000)
+        TracewayClient.killForTest()
+
+        val later = ManualScheduler(nowMs = soon.now() + 16 * 60_000)
+        val third = start(TracewayOptions(remoteConfig = false), stateDir = dir, scheduler = later)
+        third.flush(2000)
+        assertTrue(third.currentSessionId != session)
+        assertTrue(named("session.end").isEmpty())
+        assertTrue(named("traceway.session.update").isEmpty())
+        assertEquals(2, named("session.start").size)
+    }
+
+    @Test
+    fun enablingSessionRecordsOnAQuickRestartStartsAtOptIn() {
+        val dir = tmp.newFolder("quick-opt-in")
+        val disabled = TracewayOptions(sessions = false, remoteConfig = false)
+        val first = start(disabled, stateDir = dir)
+        val unreported = first.currentSessionId!!
+        first.shutdown(2000)
+        val second = start(disabled, stateDir = dir)
+        assertEquals(unreported, second.currentSessionId)
+        second.shutdown(2000)
+
+        val soon = ManualScheduler(nowMs = scheduler.now() + 60_000)
+        val enabledAt = soon.now()
+        val next = start(TracewayOptions(remoteConfig = false), stateDir = dir, scheduler = soon)
+        next.flush(2000)
+        assertTrue(next.currentSessionId != unreported)
+        val start = named("session.start").single()
+        assertEquals(enabledAt, start.timestampEpochNanos / 1_000_000)
+        assertEquals(next.currentSessionId, start.attr("session.id"))
+        assertTrue(named("session.end").isEmpty())
+        assertTrue(named("traceway.session.update").isEmpty())
+    }
+
+    @Test
+    fun aProcessKilledBeforeItsFirstPauseKeepsTheSessionStartAttributes() {
+        val dir = tmp.newFolder("sudden-exit")
+        val options = TracewayOptions(screenCapture = false, remoteConfig = false, attributes = mapOf("user.id" to "ada"))
+        val session = start(options, stateDir = dir).currentSessionId!!
+        scheduler.advance(1000) // Allow the state write, without a pause or a flush.
+        TracewayClient.killForTest()
+        val later = ManualScheduler(nowMs = scheduler.now() + 16 * 60_000)
+        start(options.copy(attributes = mapOf("user.id" to "grace")), stateDir = dir, scheduler = later).flush(2000)
+        val end = named("session.end").single { it.attr("session.id") == session }
+        assertEquals("ada", end.attr("user.id"))
+    }
+
+    @Test
     fun aKilledAppsSessionIsEndedAtTheNextLaunchWithWhatItUsed() {
         val dir = tmp.newFolder("state")
         val options = TracewayOptions(screenCapture = true, recordAllSessions = true, attributes = mapOf("user.id" to "ada"))
@@ -1161,7 +1368,10 @@ class TracewayClientTest {
         TracewayClient.killForTest()
 
         val later = ManualScheduler(nowMs = scheduler.now() + 16 * 60_000)
-        val second = start(options.copy(attributes = mapOf("user.id" to "grace")), stateDir = dir, scheduler = later)
+        val second = start(
+            options.copy(attributes = mapOf("user.id" to "grace", "user.email" to "grace@example.com")),
+            stateDir = dir, scheduler = later,
+        )
         second.flush(2000)
         val next = second.currentSessionId
         assertTrue(next != session)
@@ -1172,6 +1382,7 @@ class TracewayClientTest {
         assertNotNull(end.attr("traceway.replay.image_bytes"))
         // The server takes a session's attributes from its latest record: the end keeps the session's own.
         assertEquals("ada", end.attr("user.id"))
+        assertNull(end.attr("user.email"))
         assertEquals("grace", named("session.start").single { it.attr("session.id") == next }.attr("user.id"))
         val order = exported().map { it.eventName to it.attr("session.id") }
         assertTrue("before its successor starts: $order", order.indexOf("session.end" to session) < order.indexOf("session.start" to next))
@@ -1371,10 +1582,26 @@ class TracewayClientTest {
     }
 
     @Test
+    fun aLegacyCrashClipCannotProveItsInputOrImagePolicy() {
+        val state = tmp.newFolder("legacy")
+        val dir = File(recoveryDirectory(state), "recordings").apply { mkdirs() }
+        fun legacy() = File(dir, "${scheduler.now()}-0-1.json.gz").apply { writeBytes(byteArrayOf(1)) }
+        val saved = legacy()
+        start(TracewayOptions(screenCapture = true), stateDir = state).shutdown(2000)
+        assertTrue("the default masks inputs", http.to(RECORDINGS_URL).isEmpty())
+        assertFalse(saved.exists())
+
+        legacy()
+        val policy = mapOf("replay" to mapOf("maskAllInputs" to false, "images" to "always"))
+        start(TracewayOptions(screenCapture = true, collection = policy), stateDir = state).shutdown(2000)
+        assertEquals("a launch that permits both can recover it", 1, http.to(RECORDINGS_URL).size)
+    }
+
+    @Test
     fun replaySpoolsRequireTheOriginalDestinationAndCurrentConsent() {
         val state = tmp.newFolder("replay")
         val dir = File(recoveryDirectory(state), "recordings").apply { mkdirs() }
-        fun spool(parent: File) = File(parent, "${scheduler.now()}-0-1.json.gz").apply { writeBytes(byteArrayOf(1)) }
+        fun spool(parent: File) = File(parent, "${scheduler.now()}-0-1-masked-off.json.gz").apply { writeBytes(byteArrayOf(1)) }
         val saved = spool(dir)
         val unscoped = spool(File(state, "recordings").apply { mkdir() })
         fun restart(token: String, server: String, enabled: Boolean) {
@@ -1437,10 +1664,11 @@ class TracewayClientTest {
         start(stateDir = dir, connectionString = "another@https://traceway.test").shutdown(2000)
         assertTrue(crashFile.exists())
         assertTrue(named("exception").isEmpty())
-        val client = start(stateDir = dir)
+        val client = start(TracewayOptions(attributes = mapOf("user.id" to "new-user")), stateDir = dir)
         client.flush(2000)
         val crash = named("exception").single()
         assertEquals("early", crash.attr("exception.message"))
+        assertNull(crash.attr("user.id"))
         assertEquals(true, crash.attr("traceway.crash.before_start"))
         assertFalse(crashFile.exists())
         assertEquals(true, crash.attr("traceway.previous_run"))
@@ -1543,6 +1771,21 @@ class TracewayClientTest {
         assertEquals(1, files.listFiles()!!.size)
         start(stateDir = dir).flush(2000)
         assertEquals("AppHang", named("exception").single().attr("exception.type"))
+    }
+
+    @Test
+    fun aHangAfterTheSessionExpiredDoesNotReopenItOnTheNextLaunch() {
+        val dir = tmp.newFolder("hang-after-timeout")
+        val first = start(stateDir = dir, pid = 123)
+        val expired = first.currentSessionId!!
+        scheduler.advance(16 * 60_000)
+        assertNull(first.currentSessionId)
+        first.hangsForTest!!.stalled(4000)
+        TracewayClient.killForTest()
+
+        start(stateDir = dir, pid = 124).flush(2000)
+        val hang = named("exception").single { it.attr("exception.type") == "AppHang" }
+        assertNull("the hang happened after $expired ended", hang.attr("session.id"))
     }
 
     @Test

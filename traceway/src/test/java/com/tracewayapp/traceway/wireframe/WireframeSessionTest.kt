@@ -90,7 +90,7 @@ class WireframeSessionTest {
                 return views.capture(timestampMs, href)?.also { frames.add(it) }
             }
         }
-        val recorder = WireframeRecorder(500, 10, source, ManualMainThread(scheduler), scheduler::now)
+        val recorder = WireframeRecorder(500, CapturePacer.MAX_FPS, source, ManualMainThread(scheduler), scheduler::now)
         val touches = TouchTracker()
         private var down = 0L
 
@@ -110,7 +110,7 @@ class WireframeSessionTest {
 
         fun track(activity: Activity) = touches.track(activity.window)
 
-        /** Lets the app run, then the recorder capture what changed (it captures after a draw, at most 10 a second). */
+        /** Lets the app run and the recorder capture changes at its own rate. */
         fun settle(ms: Long = 150) {
             screen.idle()
             recorder.onDraw()
@@ -171,9 +171,13 @@ class WireframeSessionTest {
         }
 
         fun checkpoint(name: String) {
-            settle()
+            // A new dialog is deferred for one frame while its window is
+            // positioned. Let both captures precede the player's seek time.
+            settle(2 * recorder.pacer.minIntervalMs + 1)
             checkpoints[name] = scheduler.now()
             screen.screenshot(File(dir, "views/$name.png"))
+            // The very next touch must not share a timestamp with this picture.
+            scheduler.advance(recorder.pacer.minIntervalMs)
         }
 
         /** The clip from the first frame to now, checked against every frame, and saved. */
@@ -288,6 +292,12 @@ class WireframeSessionTest {
         session.checkpoint("next screen")
 
         val events = session.finish()
+        fun visibleAt(checkpoint: String): List<String> {
+            val at = session.checkpoints.getValue(checkpoint)
+            return Mirror().apply { play(events.filter { (it["timestamp"] as Number).toLong() < at }) }.texts()
+        }
+        assertTrue("the clip shows the dialog before dismissal", "Payment failed" in visibleAt("dialog"))
+        assertFalse("the clip removes the dismissed dialog", "Payment failed" in visibleAt("closed"))
         val types = events.map { (it["type"] as Number).toInt() }
         assertEquals("a meta event and a full snapshot first", listOf(4, 2), types.take(2))
         assertTrue("then mutations", types.count { it == 3 } > 30)

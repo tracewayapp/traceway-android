@@ -449,9 +449,10 @@ internal object WidgetCss {
     }
 
     /** The thumb of a switch, in the track's box. */
-    fun switchThumb(sb: StringBuilder, trackW: Float, trackH: Float, knob: Float, on: Boolean, color: Int, compact: Boolean) {
+    fun switchThumb(sb: StringBuilder, trackW: Float, trackH: Float, knob: Float, on: Boolean, color: Int, compact: Boolean, rtl: Boolean = false) {
         val travel = if (compact) trackW - knob else trackW - trackH
-        val x = if (compact) travel * (if (on) 1f else 0f) else (trackH - knob) / 2 + travel * (if (on) 1f else 0f)
+        val inset = if (compact) 0f else (trackH - knob) / 2
+        val x = if (on != rtl) inset + travel else inset
         sb.append("left:").appendPx(x).append(";top:").appendPx((trackH - knob) / 2)
             .append(";width:").appendPx(knob).append(";height:").appendPx(knob)
             .append(";border-radius:50%;background-color:").appendColor(color).append(';')

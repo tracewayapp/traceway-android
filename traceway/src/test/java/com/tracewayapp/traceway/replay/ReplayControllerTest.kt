@@ -258,6 +258,41 @@ class ReplayControllerTest {
     }
 
     @Test
+    fun offWhileDetachedClearsFramesAndInvalidatesAnUnfinishedClip() {
+        val scheduler = ManualScheduler(ioInline = false)
+        val source = FakeReplaySource()
+        val c = controller(scheduler)
+        c.attach(source)
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        val clears = source.clears
+        assertTrue(c.flush(30_000, "before"))
+        c.attach(null)
+        c.apply(Mode.OFF, maxAgeMs = 600_000)
+        c.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        c.attach(source)
+        scheduler.runIo()
+        assertTrue(http.requests.isEmpty())
+        assertTrue(source.clears > clears)
+        scheduler.ioInline = true
+        assertTrue(c.flush(30_000, "after"))
+        assertTrue(c.drainBlocking(1000))
+        assertEquals("after", segments().single()["exceptionId"])
+    }
+
+    @Test
+    fun switchingStreamingOffNeverStartsAnotherEncode() {
+        val scheduler = ManualScheduler()
+        val c = controller(scheduler)
+        val source = FakeReplaySource()
+        c.attach(source)
+        c.apply(Mode.STREAM, maxAgeMs = 600_000)
+        scheduler.advance(1000)
+        c.apply(Mode.OFF, maxAgeMs = 600_000)
+        assertTrue(source.captures.isEmpty())
+        assertFalse(c.budget.hasUploaded("s1"))
+    }
+
+    @Test
     fun clipsAreAssembledOnTheIoPool() {
         val scheduler = ManualScheduler(ioInline = false)
         val source = FakeReplaySource()
@@ -271,6 +306,27 @@ class ReplayControllerTest {
         scheduler.runIo()
         assertTrue(drained.isDone)
         assertEquals("e1", segments().single()["exceptionId"])
+    }
+
+    @Test
+    fun disablingReplayBeforeRecoveryPreventsALaterOptInFromSendingTheOldClip() {
+        val spool = tmp.newFolder("recordings")
+        val scheduler = ManualScheduler()
+        fun transport(clock: ManualScheduler) =
+            RecordingsTransport("https://h/api/recordings", "tok", http, clock, spoolDirectory = spool)
+        val previous = transport(ManualScheduler(ioInline = false))
+        previous.send(listOf(RecordingSegment(exceptionId = "before", events = emptyList())))
+        assertEquals(1, previous.spool())
+
+        val next = transport(scheduler)
+        val controller = ReplayController(next, { session }, { index++ }, scheduler)
+        controller.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        // The disk read is still waiting for a worker when the policy changes.
+        controller.apply(Mode.OFF, maxAgeMs = 600_000)
+        controller.apply(Mode.BUFFER, maxAgeMs = 600_000)
+        next.loadSpooled()
+        assertTrue("the earlier clip must not leave the device", http.requests.isEmpty())
+        assertTrue(spool.listFiles()!!.isEmpty())
     }
 
     @Test
@@ -290,8 +346,12 @@ class ReplayControllerTest {
         assertEquals(1, source.captures.size)
         assertEquals(1, c.spool(waitForClipsMs = 100))
         assertEquals(1, spool.listFiles()!!.size)
-        // The next start sends it.
-        val next = RecordingsTransport("https://h/api/recordings", "tok", http, ManualScheduler(), spoolDirectory = spool)
+        // Attaching the next recorder before its policy arrives is not an explicit opt-out.
+        val clock = ManualScheduler()
+        val next = RecordingsTransport("https://h/api/recordings", "tok", http, clock, spoolDirectory = spool)
+        val restarted = ReplayController(next, { session }, { index++ }, clock)
+        restarted.attach(FakeReplaySource())
+        restarted.apply(Mode.BUFFER, maxAgeMs = 600_000)
         next.loadSpooled()
         assertEquals("e1", segments().single()["exceptionId"])
         assertTrue(spool.listFiles()!!.isEmpty())

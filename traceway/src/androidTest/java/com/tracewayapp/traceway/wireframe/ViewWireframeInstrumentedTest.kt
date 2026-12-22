@@ -391,12 +391,14 @@ class ViewWireframeInstrumentedTest {
             override fun isCurrent() = true
             override fun post(delayMs: Long, task: () -> Unit): Cancellable = scheduler.schedule(delayMs, task)
         }
-        val recorder = WireframeRecorder(150, 10, source, main, scheduler::now)
+        val recorder = WireframeRecorder(150, CapturePacer.MAX_FPS, source, main, scheduler::now)
         val start = scheduler.now()
         recorder.start()
         scheduler.runDue()
         for (i in 1..30) {
-            scheduler.advance(100)
+            // Leave a full capture interval between scroll steps so every
+            // distinct screen reaches the clip at the supported frame rate.
+            scheduler.advance(recorder.pacer.minIntervalMs)
             onMain {
                 scroll.scrollTo(0, px(i * 12f))
                 if (i == 15) check.isChecked = true

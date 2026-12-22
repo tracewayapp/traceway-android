@@ -6,6 +6,7 @@ import android.app.Application
 import android.os.Looper
 import com.tracewayapp.traceway.internal.ManualScheduler
 import com.tracewayapp.traceway.internal.ShadowProcessImportance
+import com.tracewayapp.traceway.metrics.Decoded
 import com.tracewayapp.traceway.otel.FakeHttp
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.logs.data.LogRecordData
@@ -234,6 +235,22 @@ class BackgroundStartTest {
         shadowOf(Looper.getMainLooper()).idle()
         val client = launch(ManualScheduler(), RunningAppProcessInfo.IMPORTANCE_SERVICE)
         assertNotNull(client.currentSessionId)
+    }
+
+    @Test
+    fun customMetricsImmediatelyAfterInitWaitForTheFirstSession() {
+        var start: Runnable? = null
+        val client = launch(ManualScheduler(), RunningAppProcessInfo.IMPORTANCE_FOREGROUND, startThread = { start = it })
+        val plan = StringBuilder("trial")
+        val dims = mapOf("plan" to plan)
+        Traceway.metric("checkout.duration", 420.0, dims)
+        Traceway.count("cart.add", 2.0, dims)
+        plan.append("-expired")
+        start!!.run()
+        client.flush(2000)
+        val metrics = Decoded(http.to("https://traceway.test/api/otel/v1/metrics").map { it.plain })
+        assertEquals(420.0, metrics.histograms["checkout.duration|plan=trial"]?.sum)
+        assertEquals(2.0, metrics.sums["cart.add|plan=trial"])
     }
 
     @Test

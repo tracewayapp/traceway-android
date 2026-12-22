@@ -79,9 +79,8 @@ class TracewayReplayTest {
     private fun buffer() = TracewayReplay.apply("buffer", 600_000, true, true, "off")
 
     /** A new process on the same disk: nothing of the engine is stopped or flushed, only what it wrote stays. */
-    private fun restart(directory: File) {
-        // The state store writes 250 ms after a change.
-        scheduler.advance(300)
+    private fun restart(directory: File, waitForWrite: Boolean = true) {
+        if (waitForWrite) scheduler.advance(300)
         TracewayReplay.killForTest()
         scheduler = ManualScheduler(nowMs = scheduler.now() + 60_000)
         source = FakeReplaySource()
@@ -169,6 +168,75 @@ class TracewayReplayTest {
         assertFalse(TracewayReplay.flush(10_000, ""))
     }
 
+    private fun restartWithSavedClip(mask: Boolean = true, images: String = "off"): File {
+        val dir = tmp.newFolder("state")
+        assertTrue(start(dir))
+        TracewayReplay.setSession("s1")
+        TracewayReplay.apply("buffer", 600_000, true, mask, images)
+        assertTrue(TracewayReplay.flush(10_000, "fatal", sync = true))
+        assertTrue(http.requests.isEmpty())
+        assertEquals(1, File(dir, "recordings").listFiles()!!.count { it.name.endsWith(".json.gz") })
+        restart(dir)
+        return dir
+    }
+
+    @Test
+    fun aSyncFlushLetsTheNextProcessSendEvenWithAnIdleWorker() {
+        restartWithSavedClip()
+        buffer()
+        assertEquals("fatal", segments().single()["exceptionId"])
+    }
+
+    @Test
+    fun aSavedClipWithoutInputMaskingCannotUploadWithMaskingEnabled() {
+        val dir = restartWithSavedClip(mask = false)
+        buffer()
+        assertTrue(http.requests.isEmpty())
+        assertTrue(File(dir, "recordings").listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun relaxingMaskingWhileTheDiskReaderWaitsCannotRestoreADisallowedClip() {
+        val dir = restartWithSavedClip(mask = false)
+        scheduler.ioInline = false
+        buffer()
+        TracewayReplay.apply("buffer", 600_000, true, false, "off")
+        scheduler.runIo()
+        assertTrue(http.requests.isEmpty())
+        assertTrue(File(dir, "recordings").listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun aSavedClipWithPicturesCannotUploadUnderAStricterImagePolicy() {
+        val dir = restartWithSavedClip(images = "always")
+        TracewayReplay.apply("buffer", 600_000, true, true, "wifi")
+        assertTrue(http.requests.isEmpty())
+        assertTrue(File(dir, "recordings").listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun turningReplayOffRemovesASavedClipEvenIfThisRunNeverEnablesIt() {
+        val dir = restartWithSavedClip()
+        TracewayReplay.apply("off", 600_000, true, true, "off")
+        restart(dir)
+        buffer()
+        assertTrue(http.requests.isEmpty())
+        assertTrue(File(dir, "recordings").listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun aSyncFlushCanStillSendWithAnUnwritableRecordingDirectory() {
+        val dir = tmp.newFolder("state")
+        assertTrue(start(dir))
+        TracewayReplay.setSession("s1")
+        buffer()
+        val spool = File(dir, "recordings")
+        spool.deleteRecursively()
+        spool.writeText("a file where the directory should be")
+        assertTrue(TracewayReplay.flush(10_000, "fatal", sync = true))
+        assertEquals("fatal", segments().single()["exceptionId"])
+    }
+
     @Test
     fun aSyncFlushIsOnDiskBeforeItReturns() {
         val dir = tmp.newFolder("state")
@@ -225,6 +293,40 @@ class TracewayReplayTest {
         val before = segments().size
         scheduler.advance(30_000)
         assertEquals(before, segments().size)
+    }
+
+    @Test
+    fun theNextSegmentIndexSurvivesAKillAsSoonAsTheUploadFinishes() {
+        val dir = tmp.newFolder("state")
+        assertTrue(start(dir))
+        TracewayReplay.setSession("s1")
+        stream()
+        scheduler.advance(segmentMs)
+        assertEquals(listOf(0L), segments().map { it["segmentIndex"] })
+
+        restart(dir, waitForWrite = false)
+        TracewayReplay.setSession("s1")
+        stream()
+        scheduler.advance(segmentMs)
+        assertEquals(listOf(0L, 1L), segments().map { it["segmentIndex"] })
+        assertEquals(2L, TracewayReplay.stats()["traceway.collection.events"])
+    }
+
+    @Test
+    fun aDamagedCounterDoesNotRestartTheCallersSessionAtZero() {
+        val dir = tmp.newFolder("state")
+        File(dir, "state.json").writeText("""{"session":{"id":"s1","segmentIndex":4294967296}}""")
+        assertTrue(start(dir))
+        TracewayReplay.setSession("s1")
+        stream()
+        scheduler.advance(segmentMs)
+        TracewayReplay.setSession("s1")
+        scheduler.advance(segmentMs)
+        assertTrue(segments().isEmpty())
+
+        TracewayReplay.setSession("s2")
+        scheduler.advance(segmentMs)
+        assertEquals(listOf("s2" to 0L), segments().map { it["sessionId"] to it["segmentIndex"] })
     }
 
     @Test

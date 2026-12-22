@@ -18,9 +18,9 @@ internal class HttpResponse(
 ) {
     val ok: Boolean get() = status in 200..299
 
-    /** `Retry-After` in milliseconds, when the server sent seconds. */
+    /** Cap Retry-After at one day before converting seconds to milliseconds to avoid overflow. */
     val retryAfterMs: Long?
-        get() = headers["retry-after"]?.trim()?.toLongOrNull()?.takeIf { it > 0 }?.times(1000)
+        get() = headers["retry-after"]?.trim()?.toLongOrNull()?.takeIf { it > 0 }?.coerceAtMost(86_400L)?.times(1000)
 }
 
 /**

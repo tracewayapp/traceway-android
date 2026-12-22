@@ -60,6 +60,55 @@ class SessionManagerTest {
     }
 
     @Test
+    fun aLateCheckStillEndsAnActiveSessionAtItsDurationLimit() {
+        val m = manager(StateStore(null)).apply { start() }
+        val first = m.currentId!!
+        val limit = scheduler.nowMs + SessionManager.DEFAULT_MAX_DURATION_MS
+        repeat(11) {
+            scheduler.nowMs += 5 * 60_000
+            m.markActivity()
+        }
+        scheduler.nowMs = limit + 20_000
+        m.markActivity()
+        assertEquals(listOf("start:$first", "end:$first@$limit", "start:${m.currentId}"), events)
+        assertEquals(scheduler.nowMs, m.current?.startedAtMs)
+        m.stop()
+    }
+
+    @Test
+    fun aSessionSavedAheadOfTheClockIsNotResumed() {
+        val store = StateStore(null)
+        val first = manager(store).apply { start() }
+        val id = first.currentId!!
+        first.nextSegmentIndex()
+        first.stop()
+        scheduler.nowMs -= 600_000
+        val second = manager(store).apply { start() }
+        assertNotEquals(id, second.currentId)
+        assertEquals(0, second.nextSegmentIndex())
+        assertEquals(listOf("start:$id", "start:${second.currentId}"), events)
+        second.stop()
+    }
+
+    @Test
+    fun aDamagedSegmentCounterCannotOverwriteASavedRecording() {
+        for (index in listOf(-1L, 0x100000000L, "broken", 1.5, null)) {
+            val store = StateStore(null)
+            val saved = mutableMapOf<String, Any>(
+                "id" to "earlier", "startedAtMs" to scheduler.nowMs - 1000,
+                "lastActivityMs" to scheduler.nowMs - 100,
+            )
+            if (index != null) saved["segmentIndex"] = index
+            store.set("session", saved)
+            val m = manager(store).apply { start() }
+            assertNotEquals("saved index $index", "earlier", m.currentId)
+            assertEquals(0, m.nextSegmentIndex())
+            assertEquals("start:${m.currentId}", events.last())
+            m.stop()
+        }
+    }
+
+    @Test
     fun aRestartInsideTheInactivityWindowResumesTheSession() {
         val store = StateStore(null)
         val a = manager(store).apply { start() }

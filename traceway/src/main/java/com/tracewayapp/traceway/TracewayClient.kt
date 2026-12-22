@@ -460,8 +460,9 @@ class TracewayClient private constructor(
     /** Sessions whose start (or resumption) was reported in this run: their end is reported too, and only theirs. */
     private val reportedSessions = HashSet<String>()
 
-    /** The budget's counts in the last session record sent: a flush sends a `traceway.session.update` only for new ones. */
-    private var lastSessionCounts: Map<String, Long>? = null
+    /** A sign-in or sign-out can change the session record even when the budget did not change. */
+    private data class SessionProgress(val counts: Map<String, Long>, val globals: Map<String, String>)
+    private var lastSessionProgress: SessionProgress? = null
     private val requestSpans = LinkedHashMap<String, Span>()
 
     // Android instrumentation, installed by [Traceway.init].
@@ -759,7 +760,11 @@ class TracewayClient private constructor(
                     File(it, "hangs").deleteRecursively()
                 }
                 guarded("recovery expiry") { pruneOtherRecoveries() }
-                if (!isShutdown) recordings.loadSpooled { synchronized(lock) { recordsScreen && control.replayMode != Mode.OFF } }
+                if (!isShutdown) recordings.loadSpooled { recordedWith ->
+                    synchronized(lock) {
+                        recordsScreen && control.replayMode != Mode.OFF && replay.permitsRecovery(recordedWith)
+                    }
+                }
             }
             // How the earlier runs ended: a binder call and trace files, so off the start path too.
             scheduler.io { guarded("previous runs") { reportPreviousRuns() } }
@@ -820,6 +825,7 @@ class TracewayClient private constructor(
                 onStart = { session, resumed -> synchronized(lock) { onSessionStart(session, resumed) } },
                 onEnd = { session, endedAt -> synchronized(lock) { onSessionEnd(session, endedAt) } },
                 inactivityMs = options.sessionTimeoutMs.coerceAtLeast(MIN_SESSION_TIMEOUT_MS),
+                reportingEnabled = { control.settings.sessionsEnabled },
                 locked = { block -> synchronized(lock) { block() } },
             )
             sessions = manager
@@ -1830,6 +1836,8 @@ class TracewayClient private constructor(
         guarded("shutdown wait") { awaitQuietly(readyLatch, if (onMain) left() else timeoutMs) }
         guarded("shutdown session") {
             synchronized(lock) {
+                // Shutdown can fall between expiry and the next session check.
+                sessions?.check()
                 // A streaming session's seconds since its last segment: cut before the session's end, which counts
                 // them, and before the flush below, which sends them.
                 guarded("shutdown segment") { replay.cutNow() }
@@ -1844,7 +1852,7 @@ class TracewayClient private constructor(
         isShutdown = true
         guarded("shutdown timers") {
             synchronized(lock) {
-                sessions?.stop()
+                sessions?.stop(ended = true)
                 refreshTimer?.cancel()
                 overrideTimer?.cancel()
                 progressTimer?.cancel()
@@ -1980,7 +1988,10 @@ class TracewayClient private constructor(
             if (control.settings.persist) persisted?.saveNow(session, entries)
             if (options.captureMetrics) metrics.flush(final = true)
             store.flush()
-            if (!toDisk || outboxRefusals() != refused) {
+            val sendNow = !toDisk || outboxRefusals() != refused || recordings.hasUnspooled
+            val drainDisk = toDisk && !isMainThread()
+            if (sendNow || drainDisk) recordings.keepForSpool = false
+            if (sendNow) {
                 // Nothing can wait for the next start, or the disk did not take all of it (it is full, the directory
                 // is gone): what the processors handed over is on its way now, and is waited for on any thread.
                 logSink?.forceFlush()?.join(left(), TimeUnit.MILLISECONDS)
@@ -1988,7 +1999,7 @@ class TracewayClient private constructor(
                 val pending = listOfNotNull(logExporter?.flush(), spanExporter?.flush(), recordings.flush())
                 CompletableResultCode.ofAll(pending).join(left(), TimeUnit.MILLISECONDS)
             }
-            if (toDisk && !isMainThread()) {
+            if (drainDisk) {
                 // Everything is on disk now. Off the main thread, try to send it before the process ends; on it, the
                 // next start sends it rather than the screen staying frozen.
                 val pending = listOfNotNull(outbox?.drain(), tracewayOutbox?.drain(), recordings.flush())
@@ -2152,13 +2163,13 @@ class TracewayClient private constructor(
     }
 
     /** Keeps this process's session for the exit reason the next start may find. Under the lock. */
-    private fun rememberProcessSession(sessionId: String) {
+    private fun rememberProcessSession(sessionId: String?) {
         val key = pid.toString()
         val known = LinkedHashMap<String, Any?>()
         store.get(KEY_PROCESS_SESSIONS).asJsonObject()?.let { known.putAll(it) }
         if (known[key] == sessionId) return
         known.remove(key)
-        known[key] = sessionId
+        if (sessionId != null) known[key] = sessionId
         while (known.size > MAX_PROCESS_SESSIONS) known.remove(known.keys.first())
         store.set(KEY_PROCESS_SESSIONS, known)
     }
@@ -2337,41 +2348,44 @@ class TracewayClient private constructor(
 
     private fun emitSessionEnd(session: SessionInfo, endedAtMs: Long) {
         if (!reportedSessions.remove(session.id)) return
-        lastSessionCounts = null
+        lastSessionProgress = null
         emit(eventName = Events.SESSION_END, severity = Severity.INFO, timeMs = endedAtMs, attributes = sessionAttributes(session))
     }
 
     /**
-     * Going to the background, or a flush: what the session used so far
-     * (its `traceway.collection.*` counts, picture bytes, drops) is sent in
-     * a `traceway.session.update` when it changed since the session's last
-     * record, and kept with the stored session, with the global attributes
-     * it has now. A session whose app is never opened again then still has
-     * its counts on the server, and the next launch ends it with them, and
-     * with its own attributes (the server takes a session's attributes from
-     * its latest record). Called with the lock held.
+     * Save the session's own attributes from its first record, even if the
+     * process dies before it ever pauses. Flush and background updates are
+     * sent only when the counts or globals have changed. The start, resume
+     * and first health report always carry a record. Called with the lock held.
      */
-    private fun reportSessionProgress() {
+    private fun reportSessionProgress(eventName: String = Events.SESSION_UPDATE, force: Boolean = false) {
         val manager = sessions ?: return
         val session = manager.current ?: return
-        val attributes = sessionAttributes(session)
-        val saved = LinkedHashMap<String, Any?>(globalAttributes)
+        if (session.id !in reportedSessions) {
+            manager.save()
+            return
+        }
+        val progress = SessionProgress(replay.budget.snapshot(session.id), LinkedHashMap(globalAttributes))
+        val attributes = sessionAttributes(session, progress.counts)
+        val saved = LinkedHashMap<String, Any?>(progress.globals)
         for ((k, v) in attributes) if (k != Events.ATTR_SESSION_ID && k != Events.ATTR_SESSION_STARTED_AT) saved[k] = v
         manager.save(saved)
-        val counts = replay.budget.snapshot(session.id)
-        if (control.settings.sessionsEnabled && session.id in reportedSessions && counts != lastSessionCounts) {
-            lastSessionCounts = counts
-            emit(eventName = Events.SESSION_UPDATE, severity = Severity.INFO, attributes = attributes)
-        }
+        if (!force && (!control.settings.sessionsEnabled || progress == lastSessionProgress)) return
+        lastSessionProgress = progress
+        emit(
+            eventName = eventName,
+            severity = Severity.INFO,
+            timeMs = if (eventName == Events.SESSION_START) session.startedAtMs else null,
+            attributes = attributes,
+        )
     }
 
     /**
      * Ends a session an earlier run left open, found over at this start
      * (the app was killed in the background): `session.end` at its last
      * activity, with the attributes and counts kept with it (the replay
-     * budget's own when newer), and its memory peak. Nothing of this process
-     * is its: its global attributes are only added where the earlier run
-     * kept none.
+     * budget's own when newer), and its memory peak. The current user's
+     * attributes do not belong to that session.
      */
     private fun endEarlierSession(session: SessionInfo, endedAtMs: Long) {
         if (options.captureMetrics) {
@@ -2379,21 +2393,25 @@ class TracewayClient private constructor(
             scheduler.disk { memoryPeaks.endedEarlier(id) }
         }
         if (!control.settings.sessionsEnabled) return
+        // Even when reporting is disabled we keep a session ID for correlation.
+        // Only a reported session has a saved event to close.
+        val saved = session.saved ?: return
         val attributes = LinkedHashMap<String, Any>()
         attributes[Events.ATTR_SESSION_ID] = session.id
         attributes[Events.ATTR_SESSION_STARTED_AT] = session.startedAtMs
-        session.saved?.forEach { (k, v) -> if (v != null && k != Events.ATTR_SESSION_ID && k != Events.ATTR_SESSION_STARTED_AT) attributes[k] = v }
+        saved.forEach { (k, v) -> if (v != null && k != Events.ATTR_SESSION_ID && k != Events.ATTR_SESSION_STARTED_AT) attributes[k] = v }
+        attributes[ATTR_PREVIOUS_RUN] = true
         // The budget saves its counts as it counts: newer than the session's, when they are for this session.
         replay.budget.savedSnapshot(session.id)?.let { attributes.putAll(it) }
         emit(eventName = Events.SESSION_END, severity = Severity.INFO, timeMs = endedAtMs, attributes = attributes)
     }
 
     /** What every session event carries: the session, how much of its diagnostic budget replay used and what was dropped. */
-    private fun sessionAttributes(session: SessionInfo): Map<String, Any> {
+    private fun sessionAttributes(session: SessionInfo, counts: Map<String, Long> = replay.budget.snapshot(session.id)): Map<String, Any> {
         val out = LinkedHashMap<String, Any>()
         out[Events.ATTR_SESSION_ID] = session.id
         out[Events.ATTR_SESSION_STARTED_AT] = session.startedAtMs
-        for ((k, v) in replay.budget.snapshot(session.id)) out[k] = v
+        out.putAll(counts)
         out["traceway.replay.images"] = (sessionImagePolicy ?: control.settings.replayImages).wire
         out["traceway.replay.failed_segments"] = recordings.failedSegments.toLong()
         out["traceway.context.evicted"] = buffer.evictedCount.toLong()
@@ -2404,6 +2422,7 @@ class TracewayClient private constructor(
     }
 
     private fun onSessionStart(session: SessionInfo, resumed: Boolean) {
+        replay.budget.use(session.id)
         liveSessionId = session.id
         if (options.captureExitReasons || options.captureAppHangs) rememberProcessSession(session.id)
         sessionImagePolicy = control.settings.replayImages
@@ -2432,14 +2451,7 @@ class TracewayClient private constructor(
         }
         if (control.settings.sessionsEnabled) {
             reportedSessions.add(session.id)
-            val attributes = sessionAttributes(session)
-            lastSessionCounts = replay.budget.snapshot(session.id)
-            emit(
-                eventName = if (resumed) Events.SESSION_UPDATE else Events.SESSION_START,
-                severity = Severity.INFO,
-                timeMs = if (resumed) null else session.startedAtMs,
-                attributes = attributes,
-            )
+            reportSessionProgress(if (resumed) Events.SESSION_UPDATE else Events.SESSION_START, force = true)
         }
         applyReplay()
         scheduleRefresh()
@@ -2450,6 +2462,9 @@ class TracewayClient private constructor(
             endEarlierSession(session, endedAtMs)
             return
         }
+        // A later hang or process exit must not belong to an expired session.
+        liveSessionId = null
+        if (options.captureExitReasons || options.captureAppHangs) rememberProcessSession(null)
         replay.onSessionEnd(session.id)
         if (options.captureMetrics) {
             val id = session.id
@@ -2478,12 +2493,14 @@ class TracewayClient private constructor(
     // Only session events carry traceway.session.started_at, as in the browser SDK: the server reads the
     // session's start from them and nothing else.
     private fun enrichLog(record: ReadWriteLogRecord, signal: String): Boolean {
+        // The user signed in now may not be the one who left this record.
+        if (record.getAttribute(ATTR_PREVIOUS_RUN_KEY) == true) return true
         for ((key, value) in globalAttributes) {
             val k = AttributeKey.stringKey(key)
             if (record.getAttribute(k) == null) record.setAttribute(k, value)
         }
         // A crash is never collapsed into an earlier report of the same error: it is the one that matters.
-        if (signal == "errors" && record.getAttribute(ATTR_UNHANDLED) != true && record.getAttribute(ATTR_PREVIOUS_RUN_KEY) != true) {
+        if (signal == "errors" && record.getAttribute(ATTR_UNHANDLED) != true) {
             val key = "${record.getAttribute(ATTR_EXCEPTION_TYPE)}:${record.getAttribute(ATTR_EXCEPTION_MESSAGE)}"
             if (!admitError(key)) return false
             if (suppressedErrors > 0) {
@@ -2553,8 +2570,7 @@ class TracewayClient private constructor(
             attrs["traceway.replay.failed_segments"] = recordings.failedSegments.toLong()
             emit(eventName = Events.COLLECTION_HEALTH, severity = Severity.INFO, attributes = attrs)
             if (session != null && updateSession && session.id in reportedSessions) {
-                lastSessionCounts = replay.budget.snapshot(session.id)
-                emit(eventName = Events.SESSION_UPDATE, severity = Severity.INFO, attributes = sessionAttributes(session))
+                reportSessionProgress(force = true)
             }
         }
     }
@@ -3075,6 +3091,9 @@ class TracewayClient private constructor(
                 // The process may be killed in the background: the session's counts go up (and are kept with it)
                 // once the last segment just cut is counted.
                 replay.whenEncoded {
+                    // The network may have recovered during a long retry delay.
+                    // Give queued segments a chance before Android kills the app.
+                    recordings.flush()
                     scheduler.io {
                         guarded("background session") {
                             synchronized(lock) { if (!isShutdown) reportSessionProgress() }

@@ -11,6 +11,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowActivityManager.ApplicationExitInfoBuilder
 import java.io.ByteArrayInputStream
 
@@ -58,12 +59,18 @@ class AndroidExitSourceTest {
     }
 
     @Test
-    fun noSourceBeforeApi30AndAProcessNameEitherWay() {
-        assertNull(ExitReasons.sourceFor(app, sdkInt = 29))
-        assertNull(ExitReasons.sourceFor(null, sdkInt = 35))
-        assertTrue(ExitReasons.sourceFor(app, sdkInt = 30) is AndroidExitSource)
+    @Config(sdk = [27, 29])
+    fun noExitSourceBeforeApi30() {
+        assertNull(ExitReasons.sourceFor(app))
         assertTrue(!ExitReasons.currentProcessName(app).isNullOrEmpty())
-        assertTrue(!ExitReasons.currentProcessName(app, sdkInt = 27).isNullOrEmpty())
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun exitSourceIsAvailableFromApi30() {
+        assertNull(ExitReasons.sourceFor(null))
+        assertTrue(ExitReasons.sourceFor(app) is AndroidExitSource)
+        assertTrue(!ExitReasons.currentProcessName(app).isNullOrEmpty())
         assertEquals(emptyList<ExitRecord>(), AndroidExitSource(app, app.packageName).read())
     }
 }

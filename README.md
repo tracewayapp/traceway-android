@@ -215,6 +215,8 @@ Calls to `android.util.Log` do not pass through `System.out`. With the [Gradle p
 
 A log line has no event name (the `console` signal), its level as severity number and text (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`), `log.source` (`api` for `Traceway.log`, `stdout` and `stderr` for printed lines, `logcat` for `Log` calls, with their tag as `log.tag`) and your attributes. Logcat levels: `v` trace, `d` debug, `i` info, `w` warn, `e` error, `wtf` fatal; a throwable's stack follows the message, as logcat prints it. The console's mode, minimum severity (`signals.console.minSeverity`, `info` by default) and sample rate in the collection settings apply to all of them; `captureLogs = false` turns them all off. `Traceway.recordLog(message, severity)` still works and is deprecated.
 
+If logs disappear during a burst, check Issues for `traceway.review.reason=client_log_rate_limit`. Traceway limits ordinary records per project and client IP, so devices sharing an IP can use the same allowance. The issue shows the server’s limit in `traceway.logs.limit_30s` and the number dropped from the triggering batch in `traceway.logs.dropped`. The SDK does not retry a partially accepted batch.
+
 #### Logcat
 
 ```kotlin
@@ -263,6 +265,10 @@ Traceway.flush()
 ```
 
 There is no `setUser`: the user is the `user.id` attribute, as in the browser and Flutter SDKs. At most 64 attributes are kept; each change asks the server to evaluate its rules again about 2 seconds later.
+
+When session reporting is enabled, a flush or a move to the background updates the session if its global attributes changed, including when you remove `user.id` on sign-out. With `persistToDisk` enabled, the SDK saves the attributes with the open session. If the process dies and the session expires, the next launch uses the earlier session’s attributes to close it. Keep secrets out of global attributes.
+
+With `sessions = false`, the SDK keeps a session ID to correlate other enabled signals and discards the saved session event. Turning reporting back on at a later launch starts a fresh session, even inside the inactivity window.
 
 ### Interactions
 
@@ -516,6 +522,8 @@ Box(Modifier.tracewayMask(TracewayMaskMode.blank())) { ... }
 
 When the settings become stricter during a session (`replay.maskAllInputs` back to `true`, or `replay.images` from `always` to `wifi` or `off`, or from `wifi` to `off`), what was recorded under the looser setting does not go up any more: the frames held on the device are dropped, and so are the clips being assembled and the clips not uploaded yet, the ones a crash spooled to disk included. The screen is captured again at once, as the new setting shows it. A setting that becomes looser drops nothing. The browser, Flutter and iOS SDKs do the same.
 
+When a crash or shutdown saves a clip for the next launch, the SDK records its input masking and image policy in the local filename. The next launch discards the clip if either setting is now stricter. Older files lack this information and may contain both unmasked text and pictures. The SDK only recovers those files if replay is enabled, `replay.maskAllInputs` is `false` and the effective image policy is `always`. Under the defaults an upgrade can therefore discard a pending replay. The crash report is separate.
+
 ### Replay on its own
 
 `TracewayReplay` is the session replay of this SDK without the rest of it, for an SDK that brings its own telemetry: the Traceway React Native SDK sends its records from JavaScript and takes its replay from here. It starts the wireframe recorder and the upload of its clips, and nothing else: no OpenTelemetry providers, no remote settings, no crash or ANR handlers, no metrics, no sessions. The caller decides all of that and tells the engine.
@@ -533,9 +541,9 @@ TracewayReplay.stop()
 | Call | What it does |
 |------|--------------|
 | `start(application, options)` | Starts the recorder; replay stays off until `apply`. `TracewayReplayOptions` has `token`, `baseUrl` (a self-hosted server; clips go to `<baseUrl>/api/recordings`), `fps` (5), `maxBufferFrames` (150), `debug` and `persistToDisk` (`true`). Returns `false` without a token, with an invalid `baseUrl`, or while a client started with `Traceway.init` records the screen. |
-| `setSession(sessionId)` | The session recorded from now on. When the id changes, a streaming session's last seconds go up as its last segment and the next session's segments count from 0. The count goes on when the same id is set again after a restart of the app. |
+| `setSession(sessionId)` | The session recorded from now on. When the id changes, a streaming session's last seconds go up as its last segment and the next session's segments count from 0. The count goes on when the same id is set again after a restart of the app. If that counter is damaged, streaming waits for a new session id to avoid overwriting an earlier recording. |
 | `apply(mode, maxAgeMs, sessionSampled, maskAllInputs, images)` | `mode` is `"off"`, `"buffer"` (frames stay on the device until a `flush`) or `"stream"` (the session goes up as segments of at most 10 s); `images` is `"off"`, `"wifi"` or `"always"`. An unknown value is `"off"`. A stricter `maskAllInputs` or `images` drops what was recorded before, as above. |
-| `flush(lookbackMs, exceptionId, sync)` | Uploads the last `lookbackMs` as a clip: the exception's when `exceptionId` is given, else part of the session. With `sync = true` the clip is assembled on the calling thread and on disk before the call returns, for a process about to die; the next start sends it. |
+| `flush(lookbackMs, exceptionId, sync)` | Uploads the last `lookbackMs` as a clip linked to the exception if given, otherwise to the session. With `sync = true` the engine assembles and saves the clip on the calling thread before the process exits. If storage is unavailable, the engine attempts a live upload. After a restart, `apply` discards clips that the new input or image policy disallows. Applying `off` discards all pending clips. |
 | `setScreenName(name)` | The `href` of the frames recorded from now on. |
 | `stats()` | The session's counters as a full client reports them on session events: `traceway.collection.*`, `traceway.replay.image_bytes`, `traceway.replay.failed_segments`, `traceway.replay.capture_rate`, `traceway.replay.dropped_captures`. |
 | `drain(timeoutMs)` | Waits until the clips being assembled were sent or given up. Not for the main thread. |
@@ -623,6 +631,8 @@ Traceway.metric("checkout.duration", 1234.0, mapOf("plan" to "pro"))
 Traceway.count("cart.add")
 Traceway.setMetricDimension("experiment", "b") // `custom.experiment` on every metric
 ```
+
+You can call `Traceway.metric` and `Traceway.count` as soon as initialization begins. The SDK takes a snapshot of the dimensions you pass with each call. It buffers up to 64 observations during startup, including built-in metrics, and applies the first session’s sampling settings.
 
 `captureMetrics = false` turns it all off. A rule's `metrics` section switches metrics off (`enabled`), samples sessions (`sampleRate`; counts are weighted back by the server) or changes the upload interval (`flushSeconds`, 30–3600).
 
@@ -817,7 +827,7 @@ There is no in-process native signal handler: it would compete with the other na
 
 - **Uncaught exceptions** on every thread (see [Crashes and symbolication](#crashes-and-symbolication)).
 - **Native crashes, ANRs and low-memory kills** of earlier runs, Android 11+, and **app hangs** (see [Native crashes, ANRs and hangs](#native-crashes-anrs-and-hangs)).
-- **Sessions**: `session.start`, `session.end` and `traceway.session.update`, with the session's collection counters. An update goes up when a session goes on after a restart, when the app goes to the background and at a flush (when the counters changed), so a session whose app is never opened again still has its counts. A session ends after 15 minutes without activity (`sessionTimeoutMs`) or after 60 minutes. Activity is any touch on the app's windows (a tap, a scroll, a drag, a long press; also with `captureUserActions = false`, and nothing more is recorded for it), a screen change, `recordAction`, the app coming to the foreground and `TracewayClient.markActivity()`; the app going to the background is the session's last activity (the user was in it until then). A process Android starts in the background (for a push, a job or a broadcast: no activity on screen and no foreground importance) is not activity: a session still open goes on as the user left it, and no session starts until the app comes to the foreground or the next activity; what is recorded until then carries no session id. Most apps end by being killed in the background: the next launch then ends the session they left, with `session.end` at that last activity, the attributes and counts kept with it and its `app.memory.peak`, before it starts a new one.
+- **Sessions**: `session.start`, `session.end` and `traceway.session.update`, with the session's collection counters. A resumed session sends an update on restart. A flush or a move to the background also sends one when the counters or global attributes have changed. A session ends after 15 minutes without activity (`sessionTimeoutMs`) or after 60 minutes. Activity is any touch on the app's windows (a tap, a scroll, a drag, a long press; also with `captureUserActions = false`, and nothing more is recorded for it), a screen change, `recordAction`, the app coming to the foreground and `TracewayClient.markActivity()`; the app going to the background is the session's last activity (the user was in it until then). A process Android starts in the background (for a push, a job or a broadcast: no activity on screen and no foreground importance) is not activity: a session still open goes on as the user left it, and no session starts until the app comes to the foreground or the next activity; what is recorded until then carries no session id. Most apps end by being killed in the background: the next launch then ends the session they left, with `session.end` at that last activity, the attributes and counts kept with it and its `app.memory.peak`, before it starts a new one.
 - **Screens**: activities and AndroidX fragments, as `browser.navigation`.
 - **Taps** in the app's activities, dialogs and bottom sheets (Compose dialogs too), with the selector, type, id, shown text and label of the view, and the screen (`browser.user_action.click`, with `app.widget.*` and `app.screen.*` attributes). Taps in popups (menus, dropdowns) are recorded below Android 9 only, where Android still lets the SDK reach a popup's window; their screens are in the replay everywhere.
 - **Logs**: `System.out` / `System.err` lines, and `android.util.Log` calls with the Gradle plugin.
@@ -881,6 +891,8 @@ The wireframe of real views and Compose screens is tested on the JVM too, under 
 
 `LiveServerTest` runs the real client (its own HTTP stack and threads) against a running Traceway server when `TRACEWAY_E2E_CONNECTION` names one with an Android project, e.g. `TRACEWAY_E2E_CONNECTION=token@http://127.0.0.1:8082`.
 
+Run `./gradlew :traceway:testDebugUnitTest --tests '*WireframeSessionTest'` first to create the sample for the standalone replay test. The test saves two clips, restarts with input masking enabled and checks that the server accepts only the permitted clip.
+
 **End to end against a server** — `tools/e2e/run.py` runs `E2EScriptTest`, a scripted app: the SDK started with `Traceway.init` and the project's connection string, activities of real views and a Compose screen under Robolectric, touches dispatched to their windows (so taps go through the SDK's touch tracking and the screen through its wireframe recorder), and OkHttp calls through `TracewayOkHttpInterceptor` to a local echo server. The script stops at each phase; the harness checks through the dashboard API what the server holds, then lets it go on:
 
 1. Before an error, breadcrumbs and taps stay on the device; only the session is on the server.
@@ -891,11 +903,25 @@ The wireframe of real views and Compose screens is tested on the JVM too, under 
 6. A rule sets `replay.images` to `off`, then `always`: after a restart of the SDK the session reports `traceway.replay.images`, and the clip of a photo is a placeholder, then carries a `data:image/jpeg` picture.
 7. `app.*` metrics and `Traceway.metric` / `Traceway.count` reach the metrics API.
 
-The rules it creates target the run's instance only and are deleted at the start of the next run. It needs Python 3, a JDK in `JAVA_HOME` and a dashboard login; it builds the unit tests with `./gradlew` (`--gradle` takes another command), writes the app's log and `result.json` to `build/e2e` (`--out`), and prints the session and issue ids it created. `E2EScriptTest` is skipped in ordinary unit test runs.
+Use a dedicated test project because existing rules can affect results. The runner targets its temporary rules and captures to the test installation and removes them on exit, including when a check fails. Run `python3 -m unittest discover -s tools/e2e -p test_run.py` to check cleanup without a server.
+
+The runner needs Python 3, a JDK in `JAVA_HOME` and a dashboard login. It builds the unit tests with `./gradlew` (`--gradle` takes another command), writes the app's log and `result.json` to `build/e2e` (`--out`), and prints the session and issue ids it created. `E2EScriptTest` is skipped in ordinary unit test runs.
 
 ```bash
 python3 tools/e2e/run.py --base http://127.0.0.1:8082 --email you@example.com --password … --project "Android App"
 ```
+
+**Fieldmart replay checks** run against the original live gateway ledger with request bodies. For example, run `node fieldtest/harness/check-recordings.mjs S7c /path/to/ledger/run-id.jsonl` after the outage journey. The driver can finish even if the replay is incomplete.
+
+- In streaming mode, `S5` and `S6` check that checkout produced an order confirmation and the replay reached the final checkpoint. `S6` also requires one accepted clip of the Diagnostics screen during the session.
+- For `S6` with `fmVariant=core`, pass the driver media directory as the last argument. The checker requires the Diagnostics exception to reach the server and rejects any attempt to upload a recording.
+- `S7b` checks that the gateway accepted a single crash clip containing the Diagnostics screen and that the original session returned to Home after restart.
+- `S7c` checks that each interrupted segment arrived once with its original events and the replay reached the final checkpoint.
+- `S8` checks that one session reached the end of all four loops with four distinct order confirmations.
+
+For checkout journeys (`S5`, `S6`, `S8`), the checker also searches every decoded telemetry request for the values the journey marks as private, including requests that the gateway refused. Pass the driver's media directory as the last argument to check the run ID, steps, timing, navigation and metadata too.
+
+Keep the original gateway ledger private, including copies made with `shared/gateway/ledger.mjs export`. Forwarding uses its authorization headers, which remain even with `--no-bodies`. The Fieldmart collector strips these headers before exporting run results and marks a failed export invalid.
 
 **Wireframe gallery** — `WireframeGalleryTest` shows the 28 scenarios the iOS SDK's gallery shows (layout, positioning, transforms, clipping, stacks, constraints, text, rich text, buttons, controls, forms, the keyboard, images with replay images on and off, lists, grids, a carousel, navigation, tabs, dialogs, sheets, menus, privacy masks, a Compose screen, native views, motion, right to left, dark mode) on a 412 × 915 dp xhdpi screen. The real `WireframeRecorder` records them on its clock while each scenario taps, types, drags, opens dialogs, sheets and menus and pushes screens, with touches delivered through the windows' callbacks as a device delivers them. At each of its 70 checkpoints the test saves the picture Android drew of its windows (one pixel per dp) and the frames of the texts on screen. It replays the recording through a strict model of rrweb's replayer and fails when a frame does not rebuild exactly, a checkpoint does not show its texts or shows one it must hide, or a typed secret reaches the recording. It writes `events.json`, `run.json`, `app/<checkpoint>.png` and `tree/<checkpoint>.txt` to `traceway/build/wireframe-gallery` (`WIREFRAME_GALLERY_OUT`); `WIREFRAME_GALLERY_ONLY` runs some scenarios:
 
@@ -941,6 +967,8 @@ Then run from Android Studio (Run ▸ `example`) or from the CLI:
 ./gradlew :example:installDebug
 adb shell am start -n com.tracewayapp.traceway.example/.MainActivity
 ```
+
+For a local Traceway server on port 18182, set `TRACEWAY_URL=http://127.0.0.1:18182` before building and run `adb reverse tcp:18182 tcp:18182` before opening the app. The debug example allows HTTP on loopback. Use HTTPS for remote servers.
 
 To build a minified release and upload its mapping in one go:
 
