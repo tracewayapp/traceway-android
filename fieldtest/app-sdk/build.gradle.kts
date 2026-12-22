@@ -1,4 +1,4 @@
-// The SDK build (03-MEASUREMENT.md §1.3): Fieldmart with com.tracewayapp:traceway 2.1.0 from this repo, its OkHttp
+// The SDK build (03-MEASUREMENT.md §1.3): Fieldmart with com.tracewayapp:traceway from this repo, its OkHttp
 // interceptor, and the com.tracewayapp.symbols plugin with its defaults (so android.util.Log calls are rewritten, as
 // for a customer who follows the docs). The variant (core, buffer, stream-img, stream-noimg) is a launch setting.
 plugins {
@@ -71,5 +71,6 @@ if (providers.gradleProperty("fm.workaround.symbolsTaskDependency").getOrElse("t
 
 dependencies {
     implementation(project(":ui"))
-    implementation("com.tracewayapp:traceway:2.1.0")
+    implementation("com.tracewayapp:traceway") // Substituted by the composite build in settings.gradle.kts.
+    testImplementation("junit:junit:4.13.2")
 }

@@ -98,7 +98,7 @@ for (const cp of checkpoints) {
   let result;
   try {
     result = await page.evaluate((input) => window.twCompare(input), {
-      app: fs.existsSync(appPng) ? `file://${appPng}` : null,
+      app: cp.appPicture !== false && fs.existsSync(appPng) ? `file://${appPng}` : null,
       replay: `file://${out}/replay/${name}.png`,
       baseline: hasBaseline ? `file://${baselinePng}` : null,
       ignore: cp.ignore || [],

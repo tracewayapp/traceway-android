@@ -2,6 +2,8 @@ package com.tracewayapp.fieldmart.driver
 
 import android.app.UiAutomation
 import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
@@ -14,6 +16,30 @@ import java.util.regex.Pattern
  * milliseconds on a busy two-core emulator. Compose test tags (`fm-…` resource names) go through UiAutomator.
  */
 class Finder(private val ui: UiAutomation, private val device: UiDevice, private val pkg: String) {
+    /** A search or navigation can leave the preceding Compose tree cached.
+     * Retry the target lookup once before scrolling or giving up. */
+    fun targetBounds(id: String): Rect? {
+        bounds(id)?.let { return it }
+        if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
+        return bounds(id)
+    }
+
+    /** The keyboard transition can briefly hide a Compose editor from accessibility.
+     * Wait for its exact focused tag without sending any keys in the meantime. */
+    fun focusedTag(tag: String): Boolean {
+        val selector = By.pkg(pkg).res(tag).focused(true)
+        val deadline = SystemClock.uptimeMillis() + 300
+        do {
+            if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
+            val focused = device.hasObject(selector)
+            val active = ui.rootInActiveWindow?.packageName?.toString()
+            if (active != null && active != pkg) return false
+            if (focused && active == pkg) return true
+            SystemClock.sleep(25)
+        } while (SystemClock.uptimeMillis() < deadline)
+        return false
+    }
+
     /** The visible bounds of [id], or null when it is not on screen. */
     fun bounds(id: String): Rect? {
         viewBounds("$pkg:id/${id.replace('-', '_')}")?.let { return it }

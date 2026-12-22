@@ -9,11 +9,15 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.UiDevice
 import com.tracewayapp.fieldmart.core.Scenario
 import com.tracewayapp.fieldmart.core.Step
+import com.tracewayapp.fieldmart.core.StepLog
+import com.tracewayapp.fieldmart.core.TextTarget
 import com.tracewayapp.fieldmart.core.resourcePattern
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -50,7 +54,7 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
     private val boxer = Executors.newSingleThreadExecutor { r -> Thread(r, "FmBoxes") }
     private val boxesAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private var gesture: Future<*>? = null
-    private val stepLog = ArrayList<JsonObject>()
+    private val stepLog = StepLog()
     private val checkpoints = ArrayList<JsonObject>()
     private val actions = ArrayList<JsonObject>()
     private val boxes = LinkedHashMap<String, JsonArray>()
@@ -65,6 +69,8 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
     private val launches = ArrayList<JsonObject>()
     @Volatile
     private var released = true
+    @Volatile
+    private var lostTextTarget = false
     private val finder = Finder(ui, device, pkg)
     private val reveal by lazy {
         Reveal(device, finder, ui, input, density, { kind, id, x, y, x2, y2, ms -> record(kind, id, x, y, x2, y2, ms) }) { rec.log(it) }
@@ -125,6 +131,7 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
         gestures.shutdownNow()
 
         if (s.goneAt in (t0 + 1) until end && launches.size == 1) flags += "crashed"
+        if (stepLog.hasFailures) flags += "step-failed"
         if (maxLate > LATE_MS) flags += "late"
         writeMeta(started, end, home, stopped, quiet)
         rec.log("done flags=$flags")
@@ -144,6 +151,7 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
         val before = System.currentTimeMillis()
         shell.run("am start -W -n $pkg/${RunSpec.MAIN}")
         val ready = waitReady(before)
+        if (ready == null) flags += "no-ready"
         marks += buildJsonObject {
             put("name", "relaunch")
             put("epochMs", before)
@@ -169,7 +177,8 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
         var ok = false
         while (SystemClock.uptimeMillis() < deadline) {
             val lines = shell.run("logcat -d -v epoch -s FM:I")
-            if (lines.contains("FM_CONFIG ok")) {
+            // The first launch's confirmation is still in logcat at expiry.
+            if (lines.contains("FM_CONFIG ok run=$runId ")) {
                 ok = true
                 break
             }
@@ -226,6 +235,7 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
             // let go); anything else of input waits for the gesture before it.
             val releasedAt = if (step.action == "release") System.currentTimeMillis().also { released = true } else null
             if (step.action in INPUT || step.action in PROCESS || step.action == "release") waitGesture()
+            if (lostTextTarget) return
             val startAt = releasedAt ?: System.currentTimeMillis()
             val late = startAt - due
             if (late > maxLate) maxLate = late
@@ -236,18 +246,9 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
             } catch (e: Throwable) {
                 ok = false
                 detail = e.toString()
+                stepLog.fail(step, detail)
             }
-            stepLog += buildJsonObject {
-                put("i", step.index)
-                put("do", step.action)
-                step.id?.let { put("id", it) }
-                step.name?.let { put("name", it) }
-                put("t", step.t)
-                put("startEpochMs", startAt)
-                put("lateMs", late)
-                put("ok", ok)
-                put("detail", detail)
-            }
+            stepLog.record(step, startAt, late, detail)
             rec.log("step ${step.index} t=${step.t} ${step.action} ${step.id ?: step.name ?: ""} late=${late}ms ${if (ok) "" else "FAILED "}$detail")
         }
         val endDue = t0 + scenario.durationMs
@@ -325,8 +326,8 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
                 val d = block()
                 rec.log("gesture ${s.index} ${s.action} done: $d")
             } catch (e: Throwable) {
+                stepLog.fail(s, e.toString())
                 rec.log("gesture ${s.index} ${s.action} FAILED: $e")
-                synchronized(flags) { flags += "step-failed" }
             }
         }
         return "started"
@@ -344,7 +345,7 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
     /** The on-screen bounds of [id]: as it is, or brought fully into view first when the step says `reveal`. */
     private fun bounds(id: String, revealFirst: Boolean): Rect {
         if (revealFirst) return reveal.reveal(id)
-        return finder.bounds(id) ?: throw IllegalStateException("$id not on screen")
+        return finder.targetBounds(id) ?: throw IllegalStateException("$id not on screen")
     }
 
     private fun tapAt(id: String?, x: Float, y: Float): String = action("tap", id, x, y) { input.tap(x, y) }
@@ -391,8 +392,28 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
         return action("drag", s.id, x1, y1, x2, y2, ms) { input.swipe(x1, y1, x2, y2, ms, 16, 0, if (s.hold) ({ released }) else null) }
     }
 
+    private fun checkTextTarget(active: Boolean) {
+        if (!active) {
+            lostTextTarget = true
+            error("text input target is no longer active")
+        }
+    }
+
+    private fun inputFocus(): TextTarget.Focus {
+        val node = ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val owner = node?.packageName?.toString()
+        val keyboard = owner != pkg && node?.window?.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        return TextTarget.Focus(owner, node?.viewIdResourceName, keyboard)
+    }
+
+    private fun waitForEditor() {
+        SystemClock.sleep(25)
+        if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
+    }
+
     private fun type(s: Step): String {
         val text = s.text ?: ""
+        val expected = TextTarget(pkg, s.into)
         val start = SystemClock.uptimeMillis()
         val epoch = System.currentTimeMillis()
         var failed = 0
@@ -400,6 +421,8 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
             val due = start + i * s.perCharMs
             val wait = due - SystemClock.uptimeMillis()
             if (wait > 0) SystemClock.sleep(wait)
+            // A tap can fail, or the process can disappear between characters.
+            checkTextTarget(expected.awaitFocus(::inputFocus, ::waitForEditor, finder::focusedTag))
             if (!input.type(c)) failed++
         }
         synchronized(actions) {
@@ -417,8 +440,9 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
      * clipboard paste would put Android's clipboard overlay on the screen being recorded).
      */
     private fun paste(text: String, into: String?): String {
-        val target = (into?.let { device.findObject(selector(it)) } ?: device.findObject(By.focused(true)))
-            ?: throw IllegalStateException("no field to paste into")
+        val target = device.findObject(if (into != null) selector(into) else By.focused(true))
+        checkTextTarget(TextTarget(pkg, into).matches(target?.applicationPackage, target?.resourceName))
+        checkNotNull(target)
         val epoch = System.currentTimeMillis()
         target.text = text
         synchronized(actions) {
@@ -427,6 +451,9 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
                 put("endEpochMs", System.currentTimeMillis()); put("text", text)
             }
         }
+        // The review checkpoint needs the order button before the next tap.
+        // Revealing it also dismisses the keyboard when it covers the button.
+        if (into == "fm-checkout-notes") reveal.reveal("fm-checkout-place")
         return "paste ${text.length} chars"
     }
 
@@ -582,7 +609,7 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
     }
 
     private fun writeMeta(started: Long, end: Long, home: Long, stopped: Long, quiet: Long) {
-        rec.write("steps.json", JsonArray(stepLog).toString())
+        rec.write("steps.json", stepLog.toJson().toString())
         rec.write("checkpoints.json", JsonArray(checkpoints.map { c ->
             val at = boxesAt[(c["name"] as? JsonPrimitive)?.content]
             if (at == null) c else JsonObject(c + ("boxesEpochMs" to JsonPrimitive(at)))
@@ -612,7 +639,8 @@ class JourneyRun(private val spec: RunSpec, private val scenario: Scenario, priv
             put("launches", JsonArray(launches))
             put("marks", JsonArray(marks))
             put("shellDir", rec.shellDir)
-            put("settings", JsonObject(spec.launchExtras(scenario.launchSettings).mapValues { JsonPrimitive(it.value) }))
+            val settings = spec.launchExtras(scenario.launchSettings) - "fmToken"
+            put("settings", JsonObject(settings.mapValues { JsonPrimitive(it.value) }))
             put("device", buildJsonObject {
                 put("model", Build.MODEL)
                 put("manufacturer", Build.MANUFACTURER)

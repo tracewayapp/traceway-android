@@ -198,7 +198,7 @@ fun DiagnosticsScreen() {
             "fm-diag-slow" to { http("api/slow?ms=1500") },
             "fm-diag-event" to {
                 app.telemetry.track("fm.checkout.step", mapOf("step" to "payment", "items" to 3))
-                app.telemetry.metric("fm.cart.value", 129.95, mapOf("currency" to "EUR"))
+                app.telemetry.metric("fm.cart.value", 129.95, mapOf("currency" to "usd"))
                 status = "event and metric recorded"
             },
             "fm-diag-message" to { app.telemetry.captureMessage("FM message ${s.run}"); status = "message sent" },

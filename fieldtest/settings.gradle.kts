@@ -18,7 +18,7 @@ dependencyResolutionManagement {
     }
 }
 
-// com.tracewayapp:traceway 2.1.0 is not published: it resolves to the library in this repo.
+// Always measure the SDK in this checkout, regardless of the published version.
 includeBuild("..") {
     dependencySubstitution {
         substitute(module("com.tracewayapp:traceway")).using(project(":traceway"))

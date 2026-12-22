@@ -1,15 +1,17 @@
 #!/usr/bin/env node
-// Writes the data API responses Fieldmart asks for in its JVM tests, from the vendored fixture generator (no server,
-// no pictures): node fieldtest/harness/fx-snapshot.mjs --out fieldtest/ui/build/fx-snapshot
+// Writes Fieldmart's JVM test responses and one deal badge from the vendored fixture generator.
+// node fieldtest/harness/fx-snapshot.mjs --out fieldtest/ui/build/fx-snapshot
 // File names are the request path and query with every non-alphanumeric run as '_' (see ui DataScreensTest).
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { badgePicture } from '../shared/fixtures/images.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const D = await import(join(here, '../shared/fixtures/data.mjs'));
 const out = resolve(process.argv[process.argv.indexOf('--out') + 1] || join(here, '../ui/build/fx-snapshot'));
 mkdirSync(out, { recursive: true });
+writeFileSync(join(out, 'pct-25.png'), badgePicture('pct-25'));
 const data = D.buildData();
 const key = (p) => p.replace(/[^A-Za-z0-9]+/g, '_');
 let n = 0;

@@ -10,7 +10,10 @@ import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
+import com.tracewayapp.fieldmart.core.numberedHint
+import com.tracewayapp.fieldmart.core.productOptionHint
 import com.tracewayapp.fieldmart.core.resourcePattern
+import com.tracewayapp.fieldmart.core.revealComplete
 import java.util.regex.Pattern
 import kotlin.math.abs
 
@@ -61,12 +64,18 @@ class Reveal(
         var lastSize = 0
         var dragged = false
         var ime = ime()
+        var paymentBottom: Int? = null
         val cid = containerOf(id)
         while (SystemClock.uptimeMillis() < deadlineMs) {
-            val vb = finder.bounds(id)
+            val vb = if (dragged) finder.bounds(id) else finder.targetBounds(id)
             // A UiObject2 read while the screen changes goes stale (a screen sliding in): look again, to the deadline.
             val cb: Rect? = try {
-                if (cid != null) finder.bounds(cid) else largestScrollable()?.visibleBounds
+                when {
+                    cid != null -> finder.bounds(cid)
+                    // A fixed button can be outside the largest list. Dragging that list cannot move it.
+                    vb != null -> null
+                    else -> largestScrollable()?.visibleBounds
+                }
             } catch (_: StaleObjectException) {
                 lookAgain(id)
                 continue
@@ -76,18 +85,28 @@ class Reveal(
                 reveal(cid, depth + 1, deadlineMs)
                 continue
             }
+            // The keyboard can hide a whole row from the accessibility tree. Restore the full form
+            // before scrolling so a drag cannot skip over the field immediately below the keyboard.
+            val hiddenRow = vb == null && (cid == "fm-feed-list" || cid == "fm-checkout-form")
+            if (ime != null && (hiddenRow || vb != null && Rect.intersects(vb, ime))) {
+                // Tapping the card reopens the keyboard. Leave the following row above it too.
+                if (id == "fm-checkout-card") paymentBottom = minOf(cb?.bottom ?: ime.top, ime.top)
+                log("reveal $id: hiding the keyboard")
+                input.key(KeyEvent.KEYCODE_BACK)
+                SystemClock.sleep(450)
+                ime = ime()
+                continue
+            }
             if (vb != null) {
-                if (ime != null && Rect.intersects(vb, ime)) {
-                    log("reveal $id: hiding the keyboard")
-                    input.key(KeyEvent.KEYCODE_BACK)
-                    SystemClock.sleep(450)
-                    ime = ime()
-                    continue
-                }
                 val area = Rect(cb ?: screen())
                 if (ime != null && ime.top < area.bottom) area.bottom = ime.top
+                paymentBottom?.let { area.bottom = minOf(area.bottom, it) }
                 val horizontal = cb != null && isHorizontal(cb)
-                if (vb.width() > 0 && vb.height() > 0 && inside(vb, area, horizontal)) return if (dragged) settle(id, vb) else vb
+                val complete = revealComplete(id) { field ->
+                    val b = if (field == id) vb else finder.bounds(field)
+                    b != null && !b.isEmpty && inside(b, area, horizontal)
+                }
+                if (complete) return if (dragged) settle(id, vb) else vb
                 // Larger than its container, or a nudge did not show more of it: as visible as it gets.
                 val size = if (horizontal) vb.width() else vb.height()
                 if (cb == null || nudges >= 2 || size >= (if (horizontal) area.width() else area.height()) - 2 || (nudges > 0 && size <= lastSize + 1)) {
@@ -166,6 +185,7 @@ class Reveal(
      * (negative); null without numbers or when it is between them.
      */
     private fun hint(id: String): Int? {
+        productOptionHint(id) { finder.bounds(it) != null }?.let { return it }
         val m = Regex("^(fm-[a-z]+-[a-z]+-)(?:([a-z]+)(\\d+)-)?(\\d+)$").find(id) ?: return null
         val prefix = m.groupValues[1] + (if (m.groupValues[2].isNotEmpty()) "${m.groupValues[2]}${m.groupValues[3]}-" else "")
         val target = m.groupValues[4].toInt()
@@ -175,12 +195,7 @@ class Reveal(
         val seen = device.findObjects(By.res(pattern)).mapNotNull { o ->
             o.resourceName?.let { Regex("(\\d+)$").find(it)?.groupValues?.get(1)?.toInt() }
         }
-        if (seen.isEmpty()) return null
-        return when {
-            target > seen.max() -> target - seen.max()
-            target < seen.min() -> target - seen.min()
-            else -> null
-        }
+        return numberedHint(prefix, target, seen)
     }
 
     /**

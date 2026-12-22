@@ -82,7 +82,7 @@ class HomeFragment : Fragment(), MainActivity.Scrollable {
         }
         val badge = view.findViewById<TextView>(R.id.fm_cart_badge)
         badge.text = Cart.count.toString()
-        Cart.listen { badge.text = Cart.count.toString() }
+        Cart.listen(viewLifecycleOwner) { badge.text = Cart.count.toString() }
 
         viewLifecycleOwner.lifecycleScope.launch {
             val api = app.api
@@ -134,7 +134,6 @@ class HomeFragment : Fragment(), MainActivity.Scrollable {
         exhausted = false
         loading = false
         adapter.replaceProducts(emptyList())
-        (grid.layoutManager as GridLayoutManager).scrollToPositionWithOffset(1, 0)
         loadMore()
     }
 
@@ -152,6 +151,11 @@ class HomeFragment : Fragment(), MainActivity.Scrollable {
             if (result.items.isEmpty()) exhausted = true
             nextPage = page + 1
             adapter.appendProducts(result.items)
+            // Until the first page arrives the headers fit entirely on screen, so RecyclerView
+            // cannot move the chips to the top and the first product label stays below the fold.
+            if (gen > 0 && page == FIRST_PAGE) {
+                (grid.layoutManager as GridLayoutManager).scrollToPositionWithOffset(1, 0)
+            }
         }
     }
 
@@ -337,8 +341,16 @@ class HomeFragment : Fragment(), MainActivity.Scrollable {
                 text = money(p.compareAtCents ?: (p.priceCents * 100 / (100 - deal.percent.coerceIn(0, 90))))
                 paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
             }
-            v.findViewById<TextView>(R.id.fm_deal_percent).text = "-${deal.percent}%"
-            v.findViewById<ImageView>(R.id.fm_deal_badge).load(app.api.badgeImage(deal.badge))
+            // The badge PNG includes the percentage. Reset the fallback on every bind for recycled cards.
+            val percent = v.findViewById<TextView>(R.id.fm_deal_percent)
+            percent.text = "-${deal.percent}%"
+            percent.visibility = View.VISIBLE
+            v.findViewById<ImageView>(R.id.fm_deal_badge).apply {
+                contentDescription = percent.text
+                load(app.api.badgeImage(deal.badge)) {
+                    listener(onSuccess = { _, _ -> percent.visibility = View.GONE })
+                }
+            }
             v.findViewById<ImageView>(R.id.fm_deal_image).load(app.api.productImage(p.id, 0, 320))
         }
     }

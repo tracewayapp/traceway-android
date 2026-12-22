@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +32,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,12 +74,13 @@ import kotlinx.serialization.json.longOrNull
 @Composable
 fun FeedScreen() {
     val app = LocalApp.current
-    val model = remember { FeedModel.of(app.api) }
+    val model = app.feed
     // Loaded pages as Compose state: each row reads its own page, so it updates the moment that page arrives.
     val pages = remember { SnapshotStateMap<Int, List<FeedRow>>() }
     val expanded = remember { SnapshotStateMap<Int, Boolean>() }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    var pendingJump by remember { mutableStateOf<Int?>(null) }
     var goto by remember { mutableStateOf("") }
     var refreshing by remember { mutableStateOf(false) }
     DisposableEffect(model) {
@@ -92,6 +95,20 @@ fun FeedScreen() {
         val rows = pages[page] ?: model.page(page)
         if (rows == null) model.load(page)
         return rows?.getOrNull(index - page * FeedModel.PAGE)
+    }
+    // At the end of the list a jump is clamped to the height of the last screenful.
+    // Wait for real rows, since the shorter loading placeholders push the target out of view.
+    fun jump(index: Int) {
+        val target = index.coerceIn(0, model.total - 1)
+        pendingJump = target
+        model.load(target / FeedModel.PAGE)
+    }
+    val target = pendingJump
+    if (target != null && pages[target / FeedModel.PAGE] != null) {
+        LaunchedEffect(target) {
+            list.scrollToItem(target)
+            pendingJump = null
+        }
     }
     fun refresh() {
         refreshing = true
@@ -112,10 +129,10 @@ fun FeedScreen() {
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { scope.launch { list.scrollToItem(0) } }, Modifier.testTag("fm-feed-jump-start")) {
+            TextButton(onClick = { jump(0) }, Modifier.testTag("fm-feed-jump-start")) {
                 Text(stringResource(R.string.fm_l_feed_jumpStart))
             }
-            TextButton(onClick = { scope.launch { list.scrollToItem(model.total - 1) } }, Modifier.testTag("fm-feed-jump-end")) {
+            TextButton(onClick = { jump(model.total - 1) }, Modifier.testTag("fm-feed-jump-end")) {
                 Text(stringResource(R.string.fm_l_feed_jumpEnd))
             }
             Spacer(Modifier.weight(1f))
@@ -128,8 +145,9 @@ fun FeedScreen() {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
             OutlinedButton(
-                onClick = { goto.toIntOrNull()?.let { r -> scope.launch { list.scrollToItem(r.coerceIn(0, model.total - 1)) } } },
+                onClick = { goto.toIntOrNull()?.let(::jump) },
                 Modifier.padding(start = 4.dp).testTag("fm-feed-goto-go"),
+                contentPadding = PaddingValues(horizontal = 10.dp),
             ) { Text(stringResource(R.string.fm_l_feed_go)) }
         }
         PullToRefreshBox(isRefreshing = refreshing, onRefresh = ::refresh, modifier = Modifier.fillMaxSize()) {

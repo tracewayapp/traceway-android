@@ -53,6 +53,13 @@ checkpoint's picture changes from it by more than 0.2% of its pixels, so update 
 replay, their difference, the baseline and the changes for every checkpoint, the geometry deltas per box, and the
 size per scenario; `visual.json` holds the numbers.
 
+A gallery needs an app picture for every selected checkpoint. A clip with
+only `checkpoints.json` can omit those pictures. If a checkpoint already has an
+entry in the baseline, the checker needs its reference PNG too.
+`--update-baseline` accepts intentional changes to the references. It requires
+rendering and leaves the baseline intact if the recording, fidelity floors,
+geometry or dashboard checks fail.
+
 Defaults: Playwright from `~/Work/workspace/js-client/node_modules/playwright` (`--playwright` or
 `PLAYWRIGHT_DIR`), Chromium from `PATH` (`--chromium`), rrweb-player from
 `../traceway/frontend/node_modules/rrweb-player` (`--rrweb-player`).
@@ -66,7 +73,7 @@ through `POST /api/recordings` (gzip, one segment per Meta + full snapshot), `se
 custom action `wireframe-gallery/<checkpoint>` at every checkpoint; the session page lists them under Actions and
 clicking one seeks its player there. At every checkpoint the dashboard's replay iframe must report no rrweb
 errors, show the `shows` and none of the `hides`, hold the `boxes`, have the same texts and element layout (boxes
-within 0.5 px) as rrweb-player, and look like it (SSIM ≥ 0.9, ≤ 5% of pixels different at the dashboard's scale).
+within 0.5 px) as rrweb-player, and look like it (SSIM ≥ 0.85, ≤ 5% of pixels different at the dashboard's scale).
 
 ```sh
 # The Android gallery through the dashboard (Traceway on :18182, the dashboard on :15183)

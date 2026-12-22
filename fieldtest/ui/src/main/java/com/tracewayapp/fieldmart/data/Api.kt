@@ -71,7 +71,8 @@ class Api(private val http: OkHttpClient, private val base: String) {
         http.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw IOException("checkout ${r.code}")
             val root = json.parseToJsonElement(r.body!!.string())
-            return (root as? JsonObject)?.s("order") ?: root.toString()
+            return (root as? JsonObject)?.s("order")?.takeIf { it.matches(Regex("FM-[0-9]{6}")) }
+                ?: throw IOException("Missing or invalid order number")
         }
     }
 

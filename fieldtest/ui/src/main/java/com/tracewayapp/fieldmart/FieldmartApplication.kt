@@ -6,6 +6,8 @@ import android.os.Build
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.tracewayapp.fieldmart.data.Api
+import com.tracewayapp.fieldmart.feed.FeedModel
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import java.io.File
 
@@ -22,6 +24,7 @@ abstract class FieldmartApplication : Application(), ImageLoaderFactory {
         private set
     lateinit var api: Api
         private set
+    val feed by lazy { FeedModel(api) }
 
     /** False in [ConfigActivity]'s `:config` process, where nothing of the app starts. */
     var mainProcess = false
@@ -48,8 +51,12 @@ abstract class FieldmartApplication : Application(), ImageLoaderFactory {
         Markers.info("start ${settings.describe()} telemetry=${telemetry.name} sdk=${Build.VERSION.SDK_INT}")
     }
 
-    /** Coil with its defaults (hardware bitmaps on, memory and disk cache), on the app's OkHttp client. */
-    override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this).okHttpClient(http).build()
+    override fun newImageLoader(): ImageLoader {
+        // adb reverse can serve local pictures even when Android reports no network.
+        // Otherwise Coil forces cache-only requests and misses every uncached image.
+        val loopback = settings.fixtures.toHttpUrlOrNull()?.host in setOf("localhost", "127.0.0.1", "::1")
+        return ImageLoader.Builder(this).okHttpClient(http).networkObserverEnabled(!loopback).build()
+    }
 
     companion object {
         lateinit var instance: FieldmartApplication

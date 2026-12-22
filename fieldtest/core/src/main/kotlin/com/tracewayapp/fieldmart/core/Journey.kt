@@ -185,6 +185,59 @@ fun resourcePattern(id: String): String {
     return "^(?:.*:id/$views|${Regex.escape(id)})$"
 }
 
+/** Injected keys go to whichever app has focus, even if the store has just died. */
+class TextTarget(private val pkg: String, private val into: String?) {
+    private val field = into?.let { Regex(resourcePattern(it)) }
+
+    data class Focus(val owner: String?, val resource: String?, val inputMethod: Boolean = false)
+
+    /** The keyboard's suggestion strip can briefly own accessibility input
+     * focus between letters. Never send a key until the editor is confirmed. */
+    fun awaitFocus(read: () -> Focus, pause: () -> Unit, focusedTag: (String) -> Boolean): Boolean {
+        var focus = read()
+        var retries = 6
+        while (focus.inputMethod) {
+            if (into == null || retries-- == 0) return false
+            pause()
+            focus = read()
+        }
+        return hasFocus(focus.owner, focus.resource, focusedTag)
+    }
+
+    fun matches(owner: String?, resource: String?): Boolean =
+        owner == pkg && (field == null || resource != null && field.matches(resource))
+
+    /** A Compose editor can be a focused virtual node under an unnamed host View. */
+    fun hasFocus(owner: String?, resource: String?, focusedTag: (String) -> Boolean): Boolean {
+        if (matches(owner, resource)) return true
+        if ((owner != null && owner != pkg) || resource != null || into == null) return false
+        return focusedTag(into)
+    }
+}
+
+/** Expiry and CVV are tapped without their own reveal. Bring the whole payment group into view together. */
+fun revealComplete(id: String, visible: (String) -> Boolean): Boolean =
+    visible(id) && (id != "fm-checkout-card" || visible("fm-checkout-expiry") && visible("fm-checkout-cvv"))
+
+/** Size, colour and quantity precede the description. Their numbers are horizontal, not review indices. */
+fun productOptionHint(id: String, visible: (String) -> Boolean): Int? {
+    if (!id.startsWith("fm-product-size-") && !id.startsWith("fm-product-colour-") && !id.startsWith("fm-product-qty-")) return null
+    return if (visible("fm-product-readmore") || visible("fm-product-reviews-title")) -1 else null
+}
+
+/** A pinned week heading can stay at the top after the rows immediately below it have scrolled off. */
+fun numberedHint(prefix: String, target: Int, seen: List<Int>): Int? {
+    val first = seen.minOrNull() ?: return null
+    val last = seen.max()
+    if (target > last) return target - last
+    if (target < first) return target - first
+    if (prefix == "fm-feed-row-" && target > first) {
+        val firstRow = seen.filter { it > first }.minOrNull()
+        if (firstRow != null && target < firstRow) return target - firstRow
+    }
+    return null
+}
+
 private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
 private fun JsonObject.long(k: String): Long? = (this[k] as? JsonPrimitive)?.let { it.longOrNull ?: it.doubleOrNull?.toLong() }
 private fun JsonObject.int(k: String): Int? = long(k)?.toInt()

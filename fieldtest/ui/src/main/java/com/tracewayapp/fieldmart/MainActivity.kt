@@ -6,6 +6,8 @@ import android.os.Looper
 import android.view.ViewTreeObserver
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import com.google.android.material.bottomnavigation.BottomNavigationView
@@ -117,11 +119,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun show(screen: Screen) {
         val fm = supportFragmentManager
+        if (current != null) {
+            currentFocus?.clearFocus()
+            WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+        }
         val target: Fragment = when (screen.name) {
             "home" -> fm.findFragmentByTag("home") ?: HomeFragment()
             "product" -> (fm.findFragmentByTag("product") as? ProductFragment)?.takeIf { it.productId == screen.arg }
                 ?: ProductFragment.of(screen.arg)
-            "checkout" -> fm.findFragmentByTag("checkout") ?: CheckoutFragment()
+            "checkout" -> (fm.findFragmentByTag("checkout") as? CheckoutFragment)?.takeUnless { it.completed }
+                ?: CheckoutFragment()
             "feed" -> if (app.settings.feedViews) fm.findFragmentByTag("feedviews") ?: FeedViewsFragment() else compose(screen)
             else -> compose(screen)
         }
@@ -137,6 +144,11 @@ class MainActivity : AppCompatActivity() {
         for (f in fm.fragments) {
             if (f === target || f.tag == null) continue
             if (f.tag == "product" && tag == "product") continue
+            // Retain a draft, but never restore the receipt or payment fields for a new order.
+            if (f is CheckoutFragment && f.completed) {
+                tx.remove(f)
+                continue
+            }
             if (!f.isHidden) tx.hide(f)
             if (f.isAdded) tx.setMaxLifecycle(f, Lifecycle.State.STARTED)
         }

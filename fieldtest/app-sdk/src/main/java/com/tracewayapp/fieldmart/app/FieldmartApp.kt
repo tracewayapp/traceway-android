@@ -6,6 +6,7 @@ import androidx.navigation.NavController
 import com.tracewayapp.fieldmart.FieldmartApplication
 import com.tracewayapp.fieldmart.LaunchSettings
 import com.tracewayapp.fieldmart.Telemetry
+import com.tracewayapp.traceway.BuildConfig as TracewayBuildConfig
 import com.tracewayapp.traceway.Traceway
 import com.tracewayapp.traceway.TracewayMaskMode
 import com.tracewayapp.traceway.TracewayOptions
@@ -19,9 +20,9 @@ class FieldmartApp : FieldmartApplication() {
     override fun createTelemetry(): Telemetry = TracewayTelemetry
 }
 
-/** Fieldmart's seam implemented with Traceway 2.1.0, configured per variant as 03-MEASUREMENT.md §1.3 says. */
+/** Fieldmart's seam implemented with the local Traceway SDK, configured per variant (03-MEASUREMENT.md §1.3). */
 object TracewayTelemetry : Telemetry {
-    override val name = "traceway 2.1.0"
+    override val name = "traceway ${TracewayBuildConfig.SDK_VERSION}"
 
     override val sessionId: String? get() = Traceway.currentSessionId
 
@@ -45,6 +46,9 @@ object TracewayTelemetry : Telemetry {
             ),
             remoteConfig = s.remote,
             debug = s.evidence,
+            // The core measurement excludes replay. Only the buffer and
+            // streaming variants below should start the recorder.
+            screenCapture = false,
         )
         val images = mapOf("replay" to mapOf("images" to "always"))
         val noImages = mapOf("replay" to mapOf("images" to "off"))

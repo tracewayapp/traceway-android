@@ -4,9 +4,15 @@ import android.app.Application
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.navigation.NavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.tracewayapp.fieldmart.ui.R
 import okhttp3.Interceptor
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,8 +40,24 @@ object RecordingTelemetry : Telemetry {
     override fun captureException(error: Throwable, attributes: Map<String, String>) { calls += "exception ${error.message}" }
     override fun captureMessage(message: String) { calls += "message $message" }
     override fun track(event: String, attributes: Map<String, Any>) { calls += "track $event" }
-    override fun metric(name: String, value: Double, dimensions: Map<String, Any>) { calls += "metric $name" }
+    override fun metric(name: String, value: Double, dimensions: Map<String, Any>) {
+        calls += "metric $name $value ${dimensions["currency"]}"
+    }
     override fun reportFullyDisplayed() { calls += "fully" }
+}
+
+internal fun withFieldmartActivity(test: (MainActivity) -> Unit) {
+    RecordingTelemetry.calls.clear()
+    ShadowLog.clear()
+    val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+    try {
+        test(controller.get())
+    } finally {
+        controller.pause().stop().destroy()
+        // Run Compose disposal before Robolectric resets the paused looper. Otherwise
+        // the next activity can draw its start screen without attaching its navigator.
+        shadowOf(Looper.getMainLooper()).idle()
+    }
 }
 
 /**
@@ -62,10 +84,40 @@ class ScreensSmokeTest {
     }
 
     @Test
-    fun everyScreenShows() {
-        ShadowLog.clear()
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
+    fun cartStopsCallingTheBadgeAfterItsViewIsDestroyed() {
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry(this)
+        }
+        owner.lifecycle.currentState = Lifecycle.State.CREATED
+        val updates = mutableListOf<Int>()
+        Cart.clear()
+        Cart.listen(owner) { updates += Cart.count }
+        Cart.add(2)
+        owner.lifecycle.currentState = Lifecycle.State.DESTROYED
+        Cart.clear()
+        assertEquals(listOf(2), updates)
+    }
+
+    @Test
+    fun securityCodeHasAPublicLabelOutsideTheBlankMask() = withFieldmartActivity { activity ->
+        activity.select(MainActivity.Tab.CHECKOUT)
+        idle(1500)
+        val root = activity.window.decorView
+        val input = root.findViewById<TextView>(R.id.fm_checkout_cvv)
+        input.text = "7391"
+        idle()
+
+        val labels = ArrayList<View>()
+        val caption = activity.getString(R.string.fm_l_checkout_cvv)
+        root.findViewsWithText(labels, caption, View.FIND_VIEWS_WITH_TEXT)
+        assertTrue("mask fm_checkout_cvv blank=true" in RecordingTelemetry.calls)
+        assertTrue("CVV needs a visible label separate from the masked input", labels.any {
+            it is TextView && it !== input && it.labelFor == input.id && it.isShown && it.text.toString() == caption
+        })
+    }
+
+    @Test
+    fun everyScreenShows() = withFieldmartActivity { activity ->
         idle(500)
         val root = activity.window.decorView
         val home = names(root)
@@ -77,6 +129,8 @@ class ScreensSmokeTest {
             activity.select(tab)
             idle(1500)
         }
+        assertEquals("the Compose host attached its navigation controller", 1,
+            RecordingTelemetry.calls.count { it == "trackNavigation" })
         val checkout = names(root)
         for (id in listOf("form", "name", "email", "phone", "account", "address", "city", "postcode", "country", "date",
             "window_0", "window_1", "window_2", "door", "gift", "card", "expiry", "cvv", "cardname", "savecard", "tip", "promo",
@@ -107,6 +161,5 @@ class ScreensSmokeTest {
         val screens = ShadowLog.getLogs().filter { it.tag == "FM" && it.msg.startsWith("FM_SCREEN ") }.map { it.msg.split(' ')[1] }
         assertTrue(screens.toString(), screens.containsAll(listOf("home", "markets", "feed", "more", "checkout", "product", "search", "diag")))
         assertTrue(ShadowLog.getLogs().count { it.tag == "Fieldmart" && it.msg.startsWith("FM log ") } >= screens.size)
-        controller.pause().stop().destroy()
     }
 }

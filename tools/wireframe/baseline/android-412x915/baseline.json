@@ -172,13 +172,13 @@
   },
   "controls": {
    "fidelity": {
-    "color": 0.985,
-    "edges": 0.9567,
-    "ssim": 0.9318
+    "color": 0.9866,
+    "edges": 0.9764,
+    "ssim": 0.9309
    },
    "golden": {
-    "changed": 0.00049,
-    "strict": 0.00123
+    "changed": 0.007,
+    "strict": 0.00722
    },
    "size": [
     412,
@@ -189,13 +189,13 @@
   },
   "controls-changed": {
    "fidelity": {
-    "color": 0.9812,
-    "edges": 0.957,
-    "ssim": 0.9255
+    "color": 0.9859,
+    "edges": 0.9765,
+    "ssim": 0.9309
    },
    "golden": {
-    "changed": 0.00048,
-    "strict": 0.00123
+    "changed": 0.01065,
+    "strict": 0.01104
    },
    "size": [
     412,
@@ -206,13 +206,13 @@
   },
   "dark-mode": {
    "fidelity": {
-    "color": 0.994,
+    "color": 0.9941,
     "edges": 0.9985,
-    "ssim": 0.961
+    "ssim": 0.9574
    },
    "golden": {
-    "changed": 0.00201,
-    "strict": 0.00397
+    "changed": 0.0057,
+    "strict": 0.00572
    },
    "size": [
     412,
@@ -225,11 +225,11 @@
    "fidelity": {
     "color": 0.9953,
     "edges": 0.9985,
-    "ssim": 0.9612
+    "ssim": 0.9567
    },
    "golden": {
-    "changed": 0.00209,
-    "strict": 0.00401
+    "changed": 0.00112,
+    "strict": 0.00331
    },
    "size": [
     412,
@@ -240,13 +240,13 @@
   },
   "declarative": {
    "fidelity": {
-    "color": 0.9779,
-    "edges": 0.9717,
-    "ssim": 0.9085
+    "color": 0.9778,
+    "edges": 0.9715,
+    "ssim": 0.9072
    },
    "golden": {
-    "changed": 0.00092,
-    "strict": 0.00216
+    "changed": 0.00282,
+    "strict": 0.00282
    },
    "size": [
     412,
@@ -257,13 +257,13 @@
   },
   "declarative-changed": {
    "fidelity": {
-    "color": 0.977,
-    "edges": 0.9654,
-    "ssim": 0.9021
+    "color": 0.9775,
+    "edges": 0.9676,
+    "ssim": 0.9032
    },
    "golden": {
-    "changed": 0.00092,
-    "strict": 0.00216
+    "changed": 0.00294,
+    "strict": 0.00299
    },
    "size": [
     412,
@@ -275,12 +275,12 @@
   "declarative-scrolled": {
    "fidelity": {
     "color": 0.977,
-    "edges": 0.9654,
-    "ssim": 0.9021
+    "edges": 0.9649,
+    "ssim": 0.902
    },
    "golden": {
-    "changed": 0.00092,
-    "strict": 0.00216
+    "changed": 0.00183,
+    "strict": 0.00188
    },
    "size": [
     412,
@@ -1213,19 +1213,19 @@
    "mutations": 2
   },
   "controls": {
-   "bytes": 27316,
-   "events": 44,
-   "mutations": 17
+   "bytes": 25972,
+   "events": 38,
+   "mutations": 11
   },
   "dark-mode": {
-   "bytes": 11719,
+   "bytes": 11835,
    "events": 8,
    "mutations": 4
   },
   "declarative": {
-   "bytes": 20101,
-   "events": 34,
-   "mutations": 13
+   "bytes": 18412,
+   "events": 32,
+   "mutations": 11
   },
   "dialogs": {
    "bytes": 9828,

@@ -45,7 +45,7 @@ Needs Node with Playwright (--playwright), Chromium (--chromium) and
 rrweb-player (--rrweb-player, default the dashboard's copy in
 ../traceway/frontend/node_modules).
 """
-import argparse, fnmatch, html, json, os, re, shutil, subprocess, sys, urllib.parse
+import argparse, fnmatch, html, json, os, re, shutil, subprocess, sys, tempfile, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
@@ -229,25 +229,43 @@ def boxes_from_tree(path, width, height, secrets):
     return [b for b in found if counts[b['text']] == 1]
 
 
-def fetch(args, out):
+def fetch(args, out, work=None):
     """Copies the run into [out] from --dir or the artifact of --gh-run, and returns where it came from."""
     if args.dir:
         source = os.path.abspath(args.dir)
     else:
-        source = os.path.join(out, 'download')
-        shutil.rmtree(source, ignore_errors=True)
+        source = os.path.join(work, 'download')
         subprocess.run(['gh', 'run', 'download', str(args.gh_run), '-n', args.artifact, '-D', source,
                         '-R', args.repo], check=True)
-    if os.path.abspath(source) != os.path.abspath(out):
+    if not os.path.samefile(source, out):
         shutil.copy(os.path.join(source, 'events.json'), os.path.join(out, 'events.json'))
+        # A previous gallery's run.json would take precedence over a clip's
+        # checkpoints.json when both use the default output directory.
         for name in ('run.json', 'checkpoints.json'):
+            dest = os.path.join(out, name)
             if os.path.exists(os.path.join(source, name)):
-                shutil.copy(os.path.join(source, name), os.path.join(out, name))
-        pictures = next((os.path.join(source, d) for d in ('app', 'views') if os.path.isdir(os.path.join(source, d))), None)
-        shutil.rmtree(os.path.join(out, 'app'), ignore_errors=True)
-        if pictures:
-            shutil.copytree(pictures, os.path.join(out, 'app'))
+                shutil.copy(os.path.join(source, name), dest)
+            elif os.path.isfile(dest):
+                os.remove(dest)
     return source
+
+
+def copy_pictures(source, out, checkpoints):
+    # Never remove out/app. It may contain the input clip or a project.
+    # Replace only the named screenshots and keep a missing picture
+    # missing when reusing the output of an earlier gallery.
+    pictures = next((os.path.join(source, d) for d in ('app', 'views') if os.path.isdir(os.path.join(source, d))), None)
+    dest = os.path.join(out, 'app')
+    for cp in checkpoints:
+        name = cp['name']
+        if os.path.basename(name) != name:
+            sys.exit(f'invalid checkpoint name: {name}')
+        png = f'{name}.png'
+        cp['appPicture'] = pictures is not None and os.path.isfile(os.path.join(pictures, png))
+        if cp['appPicture']:
+            os.makedirs(dest, exist_ok=True)
+            if not os.path.samefile(pictures, dest):
+                shutil.copy(os.path.join(pictures, png), os.path.join(dest, png))
 
 
 def load_run(args, source, out, events):
@@ -397,15 +415,20 @@ def evaluate_visual(check, visual, baseline, run, cps, args):
     known = baseline.get('checkpoints', {})
     floors = {'ssim': args.floor_ssim, 'edges': args.floor_edges, 'color': args.floor_color}
     verdicts = {}
-    by_name = {cp['name']: cp for cp in cps}
-    for name, v in visual['checkpoints'].items():
-        if name not in by_name:
+    for cp in cps:
+        name = cp['name']
+        v = visual['checkpoints'].get(name)
+        if v is None:
+            verdicts[name] = ['no replay rendering']
+            check(False, f'visual {name}', 'no replay rendering')
             continue
         problems = []
         fid = v.get('fidelity')
         base = (known.get(name) or {}).get('fidelity') or {}
         if fid is None:
             problems_note = 'no app picture'
+            if run['gallery']:
+                problems.append(problems_note)
         else:
             problems_note = ''
             for metric, floor in floors.items():
@@ -415,14 +438,17 @@ def evaluate_visual(check, visual, baseline, run, cps, args):
                     continue
                 if value < floor:
                     problems.append(f'{metric} {value:.3f} below the floor {floor}')
-                if metric in base and value < base[metric] - args.tolerance:
+                if not args.update_baseline and metric in base and value < base[metric] - args.tolerance:
                     problems.append(f'{metric} {value:.3f} fell from {base[metric]:.3f}')
         golden = v.get('golden')
-        if golden is not None and golden['changed'] > args.max_change:
-            problems.append(f'{golden["changed"] * 100:.2f}% of pixels changed from the baseline')
+        if not args.update_baseline:
+            if name in known and golden is None:
+                problems.append('no baseline rendering')
+            elif golden is not None and golden['changed'] > args.max_change:
+                problems.append(f'{golden["changed"] * 100:.2f}% of pixels changed from the baseline')
         if v.get('screens', 1) != 1:
             problems.append(f'{v.get("screens")} screen nodes in the replay')
-        rendered = shows_and_hides(by_name[name], v.get('texts') or [])
+        rendered = shows_and_hides(cp, v.get('texts') or [])
         problems += [f'rrweb-player: {p}' for p in rendered]
         verdicts[name] = problems
         f = fid or {}
@@ -588,7 +614,7 @@ def write_report(out, run, cps, stats, sizes, text_results, visual, verdicts, ba
 <tr><td>mutations</td><td>{(text_results.get(name) or {}).get('mutations', '–')}</td></tr>
 <tr><td>geometry</td><td>{geo}</td></tr></table>
 {''.join(f'<div class="p">{e(p)}</div>' for p in problems)}{geo_table}</th>
-<td>{img(f'app/{file}.png')}</td><td>{img(f'replay/{file}.png')}</td>
+<td>{img(f'app/{file}.png') if cp['appPicture'] else '–'}</td><td>{img(f'replay/{file}.png')}</td>
 <td>{img(f'delta/{file}.png')}</td><td>{img(f'baseline/{file}.png')}</td><td>{img(f'diff/{file}.png')}</td>{dash_cells}</tr>''')
     size_rows = ''.join(
         f'<tr><td>{e(sid)}</td><td>{s["bytes"] // 1024} KB</td><td>{s["events"]}</td><td>{s["mutations"]}</td>'
@@ -679,13 +705,17 @@ def main():
     args = ap.parse_args()
     if args.dashboard and args.no_visual:
         ap.error('--dashboard compares with the standalone rendering; drop --no-visual')
+    if args.update_baseline and args.no_visual:
+        ap.error('--update-baseline requires rendering and cannot be used with --no-visual')
 
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
-    source = fetch(args, out)
-    with open(os.path.join(out, 'events.json')) as f:
-        events = json.load(f)
-    run = load_run(args, source, out, events)
+    with tempfile.TemporaryDirectory(prefix='traceway-gallery-') as work:
+        source = fetch(args, out, work)
+        with open(os.path.join(out, 'events.json')) as f:
+            events = json.load(f)
+        run = load_run(args, source, out, events)
+        copy_pictures(source, out, run['checkpoints'])
     cps = selected(run, args.only)
     if not cps:
         sys.exit(f'--only {args.only} matches no checkpoint')
@@ -735,7 +765,9 @@ def main():
             dash_result = {'problems': ['dashboard.mjs wrote no result'], 'checkpoints': {}}
         dash_verdicts = evaluate_dashboard(check, dash_result, visual, run, cps, args)
 
-    if args.update_baseline:
+    if args.update_baseline and check.failures:
+        print('  ...  skipping baseline update because checks failed')
+    elif args.update_baseline:
         os.makedirs(baseline_dir, exist_ok=True)
         for cp in cps:
             replay_png = os.path.join(out, 'replay', f"{cp['name']}.png")

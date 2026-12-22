@@ -17,6 +17,7 @@ class FeedModel(private val api: Api) {
     var total = TOTAL
         private set
     /** Called (on a pool thread) with the page that just arrived. */
+    @Volatile
     var listener: ((Int) -> Unit)? = null
 
     /** The row at [index], or null while its page loads (it starts loading now). */
@@ -60,10 +61,5 @@ class FeedModel(private val api: Api) {
         const val TOTAL = 10_000
         const val PAGE = 100
         const val SECTION = 50
-
-        @Volatile
-        private var shared: FeedModel? = null
-
-        fun of(api: Api): FeedModel = shared ?: synchronized(this) { shared ?: FeedModel(api).also { shared = it } }
     }
 }

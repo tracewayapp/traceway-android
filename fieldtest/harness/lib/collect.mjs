@@ -1,6 +1,7 @@
 // Turns what the driver left on the device (pulled into a raw folder) into a run folder of 05-RESULTS-FORMAT.md §2.
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, copyFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseSampleBlocks, cpuFromBlocks, parseGfxinfo, frameMetrics, parseMeminfo, captureTimes, capturePacing, markers, median } from './raw.mjs';
@@ -18,6 +19,31 @@ export function ledgerLines(ledgerDir, runId, file = `${runId}.jsonl`) {
   const f = join(ledgerDir, file);
   if (!existsSync(f)) return [];
   return readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
+
+// The shared tool writes files one at a time. Redact its input first so
+// credentials cannot reach results even if the export is interrupted.
+function exportLedger(source, runId, dest, evidence) {
+  const staged = mkdtempSync(join(tmpdir(), 'fm-ledger-'));
+  try {
+    for (const suffix of ['.jsonl', '.forward.jsonl', '.fx.jsonl']) {
+      if (!existsSync(join(source, runId + suffix))) continue;
+      const rows = ledgerLines(source, runId, runId + suffix);
+      for (const row of rows) {
+        for (const k of Object.keys(row.headers || {})) if (k.toLowerCase() === 'authorization') delete row.headers[k];
+        if (suffix !== '.fx.jsonl' && row.body) row.body = relative(staged, join(source, row.body));
+      }
+      writeFileSync(join(staged, 'report' + suffix), rows.map(row => JSON.stringify(row) + '\n').join(''));
+    }
+    const tool = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'shared/gateway/ledger.mjs');
+    const result = spawnSync(process.execPath, [tool, 'export', '--ledger', staged, '--run', 'report', '--to', dest,
+      ...(evidence ? [] : ['--no-bodies'])], { encoding: 'utf8' });
+    return result.status === 0;
+  } catch {
+    return false;
+  } finally {
+    rmSync(staged, { recursive: true, force: true });
+  }
 }
 
 export function netMetrics(lines, durationMs) {
@@ -124,14 +150,15 @@ export function collectRun(rawDir, shellDir, outDir, ctx = {}) {
   // Checkpoints, steps, actions.
   const cps = readJson(join(rawDir, 'checkpoints.json'), []);
   writeFileSync(join(outDir, 'checkpoints.json'), JSON.stringify(cps, null, 1));
-  for (const f of ['steps.json', 'actions.json', 'run-meta.json']) copyIf(join(rawDir, f), join(outDir, f));
+  for (const f of ['steps.json', 'actions.json']) copyIf(join(rawDir, f), join(outDir, f));
+  // Older driver builds wrote launch credentials here.
+  delete meta.settings?.fmToken;
+  writeFileSync(join(outDir, 'run-meta.json'), JSON.stringify(meta));
 
   // The ledger slice, with the fixture requests (fxlog.jsonl), by the shared ledger tool; bodies are kept for evidence
   // runs only (05-RESULTS-FORMAT.md §1).
   if (ctx.ledgerDir) {
-    const tool = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'shared/gateway/ledger.mjs');
-    const r = spawnSync(process.execPath, [tool, 'export', '--ledger', ctx.ledgerDir, '--run', meta.runId, '--to', outDir, ...(meta.evidence ? [] : ['--no-bodies'])], { encoding: 'utf8' });
-    if (r.status !== 0) flags.add('ledger-export-failed');
+    if (!exportLedger(ctx.ledgerDir, meta.runId, outDir, meta.evidence)) flags.add('ledger-export-failed');
     Object.assign(metrics, netMetrics(ledgerLines(outDir, null, 'ledger.jsonl'), end - t0));
   }
 
@@ -162,7 +189,9 @@ export function collectRun(rawDir, shellDir, outDir, ctx = {}) {
 
   const expectedDeath = EXPECTS_DEATH.test(meta.scenario);
   if (expectedDeath) flags.delete('crashed');
-  const valid = !flags.has('late') && !flags.has('crashed') && !flags.has('driver-error') && !flags.has('no-ready') && !flags.has('step-failed');
+  // Earlier drivers stored the expiry launch result only in marks.
+  if (meta.marks?.some(m => m.name === 'relaunch' && m.readyEpochMs == null)) flags.add('no-ready');
+  const valid = !['late', 'crashed', 'driver-error', 'no-ready', 'step-failed', 'config-unconfirmed', 'ledger-export-failed'].some(f => flags.has(f));
   const run = {
     runId: meta.runId,
     campaign: ctx.campaign || null,

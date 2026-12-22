@@ -31,8 +31,19 @@ jobs:
       - name: Test release and device workflows offline
         run: python3 scripts/tests/test_workflows.py
 
+      - name: Test the end-to-end and gallery runners offline
+        run: |
+          python3 -m unittest discover -s tools/e2e -p test_run.py
+          python3 -m unittest discover -s tools/wireframe -p test_run.py
+
       - name: Run unit tests
         run: ./gradlew :traceway:testDebugUnitTest --stacktrace
+
+      - name: Test Fieldmart journeys and screens
+        run: |
+          node --test fieldtest/harness/test/recordings.test.mjs
+          node fieldtest/harness/fx-snapshot.mjs --out fieldtest/ui/build/fx-snapshot
+          ./gradlew -p fieldtest :core:test :ui:testDebugUnitTest :app-sdk:testDebugUnitTest --stacktrace
 
       # The plugin is an included build: the SDK's test task does not run its tests.
       - name: Run Gradle plugin tests
@@ -46,4 +57,7 @@ jobs:
           name: traceway-unit-test-report
           path: |
             traceway/build/reports/tests/testDebugUnitTest/
+            fieldtest/core/build/reports/tests/test/
+            fieldtest/ui/build/reports/tests/testDebugUnitTest/
+            fieldtest/app-sdk/build/reports/tests/testDebugUnitTest/
             gradle-plugin/build/reports/tests/test/

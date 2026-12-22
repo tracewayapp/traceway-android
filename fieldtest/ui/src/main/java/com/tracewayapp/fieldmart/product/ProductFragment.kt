@@ -231,10 +231,15 @@ class ProductFragment : Fragment() {
             holder.stars.text = "★".repeat(r.rating.coerceIn(0, 5)) + "☆".repeat(5 - r.rating.coerceIn(0, 5))
             holder.text.text = r.text
             FmIds.set(holder.helpful, "fm-product-helpful-${r.id}")
-            holder.helpful.text = getString(R.string.fm_l_product_helpful) + if (r.id in helpful) " (1)" else ""
+            val label = getString(R.string.fm_l_product_helpful)
+            fun updateHelpful() {
+                holder.helpful.text = if (r.id in helpful) "$label (1)" else label
+            }
+            updateHelpful()
             holder.helpful.setOnClickListener {
                 if (!helpful.add(r.id)) helpful.remove(r.id)
-                notifyItemChanged(holder.bindingAdapterPosition)
+                // A full row change can start and cancel avatar loads during RecyclerView pre-layout.
+                updateHelpful()
             }
         }
     }

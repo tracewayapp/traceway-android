@@ -248,7 +248,16 @@ async function play() {
       }
       await row.first().click();
       await page.waitForTimeout(600);
-      await iframe.screenshot({ path: path.join(out, 'dashboard', `${cp.name}.png`) });
+      // Locator screenshots round both edges out to whole CSS pixels.
+      // At the player's fractional scale that adds a border and stretches
+      // the comparison. Clip the page to the actual frame bounds instead.
+      await iframe.scrollIntoViewIfNeeded();
+      const clip = await iframe.boundingBox();
+      if (!clip) {
+        entry.problems.push('the replay frame is hidden');
+        continue;
+      }
+      await page.screenshot({ path: path.join(out, 'dashboard', `${cp.name}.png`), clip });
       Object.assign(entry, await page.evaluate(
         ({ boxes, tolerance }) => window.twProbe(document.querySelector('.replayer-wrapper iframe').contentDocument, boxes, tolerance),
         { boxes: cp.boxes || [], tolerance },

@@ -1,3 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Fieldmart's fixed texts are generated from shared/labels.json (fm_l_*, build/generated/fm-ids/res). -->
-<resources />
+<resources>
+    <string name="fm_checkout_failed">The order could not be confirmed. Please try again.</string>
+</resources>

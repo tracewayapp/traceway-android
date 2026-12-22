@@ -35,7 +35,7 @@ import com.tracewayapp.fieldmart.widget.SparklineView
  */
 class FeedViewsFragment : Fragment() {
     private val app by lazy { FieldmartApplication.of(requireContext()) }
-    private val model by lazy { FeedModel.of(app.api) }
+    private val model by lazy { app.feed }
     private val expanded = HashSet<Int>()
     private lateinit var list: RecyclerView
     private lateinit var layout: LinearLayoutManager

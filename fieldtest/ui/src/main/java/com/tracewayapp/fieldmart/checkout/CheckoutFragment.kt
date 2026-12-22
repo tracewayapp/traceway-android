@@ -25,6 +25,7 @@ import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import com.tracewayapp.fieldmart.Cart
 import com.tracewayapp.fieldmart.FieldmartApplication
 import com.tracewayapp.fieldmart.FmIds
 import com.tracewayapp.fieldmart.MainActivity
@@ -54,6 +55,8 @@ class CheckoutFragment : Fragment() {
     private var instruction = "none"
     private var agreed = false
     private var date = ""
+    var completed = false
+        private set
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View =
         inflater.inflate(R.layout.fm_checkout, container, false)
@@ -256,6 +259,9 @@ class CheckoutFragment : Fragment() {
     }
 
     private fun place(root: View) {
+        val submit = root.findViewById<View>(R.id.fm_checkout_place)
+        if (!submit.isEnabled || completed) return
+        submit.isEnabled = false
         fun text(id: Int) = root.findViewById<TextView>(id).text?.toString() ?: ""
         val form = linkedMapOf(
             "name" to text(R.id.fm_checkout_name), "email" to text(R.id.fm_checkout_email), "phone" to text(R.id.fm_checkout_phone),
@@ -267,7 +273,14 @@ class CheckoutFragment : Fragment() {
         )
         viewLifecycleOwner.lifecycleScope.launch {
             val order = withContext(Dispatchers.IO) { runCatching { app.api.checkout(form) }.getOrNull() }
-            root.findViewById<TextView>(R.id.fm_checkout_order).text = getString(R.string.fm_l_checkout_successDetail).replace("{order}", order ?: "?")
+            if (order == null) {
+                submit.isEnabled = true
+                Snackbar.make(root, R.string.fm_checkout_failed, Snackbar.LENGTH_LONG).show()
+                return@launch
+            }
+            completed = true
+            Cart.clear()
+            root.findViewById<TextView>(R.id.fm_checkout_order).text = getString(R.string.fm_l_checkout_successDetail).replace("{order}", order)
             root.findViewById<View>(R.id.fm_checkout_success).visibility = View.VISIBLE
         }
     }
